@@ -39,11 +39,54 @@ from urllib.parse import parse_qs, unquote, urlparse
 COORD_LIMIT = 10 ** 12          # 单坐标上限（毫米），约 1000 km，远超工地尺度
 MAX_BODY_BYTES = 2 * 1024 * 1024
 SERVICE_NAME = "archaeo-site-evidence"
-SERVICE_VERSION = "1.2.0"
+SERVICE_VERSION = "1.3.0"
 
 # 土样称重为正整数毫克；SQLite INTEGER 有符号 64 位上限，显式校验以避免绑定溢出。
 MAX_WEIGHT_MG = 2 ** 63 - 1
 MAX_ID_LEN = 96
+
+# 保护性回填：体积单位为立方毫米(mm³)，厚度单位为整数毫米(mm)。
+# 持久化体积/余额均落 SQLite INTEGER，按 64 位有符号上限显式校验；
+# 几何与体积计算本身全部使用 Python 任意精度整数并按压缩板层成块处理，
+# 绝不逐毫米格或逐体积单位展开。
+MAX_VOLUME_MM3 = 2 ** 63 - 1
+MAX_THICKNESS_MM = 10 ** 12
+
+# 回填材料用途：隔离料（紧贴原剥取面的完整隔离层）/ 填料（铺在隔离层之上）。
+BF_PURPOSE_ISOLATION = "isolation"
+BF_PURPOSE_FILL = "fill"
+BF_PURPOSE_CN = {
+    BF_PURPOSE_ISOLATION: "隔离料",
+    BF_PURPOSE_FILL: "填料",
+}
+BF_PURPOSE_FROM_INPUT = {
+    "ISOLATION": BF_PURPOSE_ISOLATION,
+    "ISOLATOR": BF_PURPOSE_ISOLATION,
+    "SEPARATOR": BF_PURPOSE_ISOLATION,
+    "SEPARATION": BF_PURPOSE_ISOLATION,
+    "BARRIER": BF_PURPOSE_ISOLATION,
+    "隔离料": BF_PURPOSE_ISOLATION,
+    "隔离层材料": BF_PURPOSE_ISOLATION,
+    "隔离": BF_PURPOSE_ISOLATION,
+    "隔层料": BF_PURPOSE_ISOLATION,
+    "FILL": BF_PURPOSE_FILL,
+    "FILLER": BF_PURPOSE_FILL,
+    "BACKFILL": BF_PURPOSE_FILL,
+    "BACKFILL_MATERIAL": BF_PURPOSE_FILL,
+    "填料": BF_PURPOSE_FILL,
+    "填充料": BF_PURPOSE_FILL,
+    "填土": BF_PURPOSE_FILL,
+    "回填料": BF_PURPOSE_FILL,
+}
+
+# 回填作业种类与材料去向。
+BF_KIND_PLACE = "place"        # 铺填
+BF_KIND_UNCOVER = "uncover"    # 揭开
+BF_KIND_CN = {BF_KIND_PLACE: "铺填", BF_KIND_UNCOVER: "揭开"}
+
+BF_DISP_PLACED = "placed"                       # 铺填扣减（现场留存）
+BF_DISP_RETURNED = "returned_reusable"           # 揭出可复用 -> 记回原批次可用量
+BF_DISP_SCRAPPED = "scrapped"                    # 揭出不可复用 -> 报废
 
 # 年代编目：整数日历年允许的绝对范围（远超考古/地质年代尺度；区间运算本身不逐年份枚举）。
 YEAR_LIMIT = 10 ** 12
@@ -595,6 +638,91 @@ CREATE TABLE IF NOT EXISTS date_catalogs (
 );
 CREATE INDEX IF NOT EXISTS idx_date_catalogs_profile
     ON date_catalogs(profile_id, created_at);
+
+-- ===========================================================================
+-- 保护性回填子系统（v1.3 新增）：料库批次 -> 铺填/揭开作业 -> 层状现场状态
+-- ===========================================================================
+
+-- 料库按唯一批号登记；所有剖面共用同一料库（批次不绑定 profile）。
+-- 每个批次的守恒恒等式：initial_volume_mm3 =
+--   available_volume_mm3 + on_site_volume_mm3 + scrapped_volume_mm3。
+-- 铺填：available -= V, on_site += V；
+-- 揭开可复用：on_site -= V, available += V（记回原批次）；
+-- 揭开不可复用：on_site -= V, scrapped += V。
+CREATE TABLE IF NOT EXISTS backfill_batches (
+    batch_id              TEXT PRIMARY KEY,
+    purpose               TEXT NOT NULL
+                          CHECK (purpose IN ('isolation','fill')),
+    initial_volume_mm3   INTEGER NOT NULL CHECK (initial_volume_mm3 > 0),
+    reusable              INTEGER NOT NULL CHECK (reusable IN (0,1)),
+    available_volume_mm3  INTEGER NOT NULL CHECK (available_volume_mm3 >= 0),
+    on_site_volume_mm3    INTEGER NOT NULL CHECK (on_site_volume_mm3 >= 0),
+    scrapped_volume_mm3   INTEGER NOT NULL CHECK (scrapped_volume_mm3 >= 0),
+    note                  TEXT,
+    req_id                TEXT NOT NULL,
+    created_at            TEXT NOT NULL
+);
+
+-- 一笔回填作业：place=铺填（指定批次+正厚度），uncover=揭开（指定统一保留总厚度）。
+-- 矩形为剖面半开整数毫米坐标，整块必须落在该剖面已剥取区域（可跨多张回执）。
+-- document_json 为受理当时的完整不可变明细快照（分区层厚/批次、退库报废明细）。
+CREATE TABLE IF NOT EXISTS backfill_ops (
+    op_id                 TEXT PRIMARY KEY,
+    profile_id            TEXT NOT NULL REFERENCES profiles(profile_id),
+    op_seq                INTEGER NOT NULL,
+    kind                  TEXT NOT NULL CHECK (kind IN ('place','uncover')),
+    batch_id              TEXT REFERENCES backfill_batches(batch_id),
+    x0 INTEGER NOT NULL, y0 INTEGER NOT NULL, x1 INTEGER NOT NULL, y1 INTEGER NOT NULL,
+    thickness_mm          INTEGER CHECK (thickness_mm IS NULL OR thickness_mm > 0),
+    retain_thickness_mm  INTEGER CHECK (retain_thickness_mm IS NULL OR retain_thickness_mm >= 0),
+    total_volume_mm3      INTEGER NOT NULL CHECK (total_volume_mm3 > 0),
+    crossed_receipts_json TEXT NOT NULL,
+    document_json         TEXT NOT NULL,
+    note                  TEXT,
+    req_id                TEXT NOT NULL,
+    created_at            TEXT NOT NULL,
+    UNIQUE (profile_id, op_seq),
+    CHECK (x0 < x1 AND y0 < y1),
+    CHECK (
+        (kind = 'place' AND batch_id IS NOT NULL
+             AND thickness_mm IS NOT NULL AND retain_thickness_mm IS NULL)
+        OR
+        (kind = 'uncover' AND batch_id IS NULL
+             AND thickness_mm IS NULL AND retain_thickness_mm IS NOT NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_backfill_ops_profile_seq
+    ON backfill_ops(profile_id, op_seq);
+CREATE INDEX IF NOT EXISTS idx_backfill_ops_created ON backfill_ops(created_at);
+
+-- 作业的逐原批次体积明细：铺填一行 placed；揭开按实际揭出体积每批次一行，
+--  disposition 为 returned_reusable（退回原批次可用）或 scrapped（报废）。
+CREATE TABLE IF NOT EXISTS backfill_op_lines (
+    line_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id       TEXT NOT NULL REFERENCES backfill_ops(op_id),
+    seq         INTEGER NOT NULL,
+    batch_id    TEXT NOT NULL REFERENCES backfill_batches(batch_id),
+    purpose     TEXT NOT NULL CHECK (purpose IN ('isolation','fill')),
+    volume_mm3  INTEGER NOT NULL CHECK (volume_mm3 > 0),
+    disposition TEXT NOT NULL
+                CHECK (disposition IN ('placed','returned_reusable','scrapped')),
+    UNIQUE (op_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_backfill_lines_batch ON backfill_op_lines(batch_id);
+
+-- 料库余额变动台账（每作业每批次一行带符号增量），与余额列在同一事务内更新。
+CREATE TABLE IF NOT EXISTS backfill_ledger (
+    ledger_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id                TEXT NOT NULL REFERENCES backfill_ops(op_id),
+    batch_id             TEXT NOT NULL REFERENCES backfill_batches(batch_id),
+    delta_available_mm3  INTEGER NOT NULL,
+    delta_on_site_mm3    INTEGER NOT NULL,
+    delta_scrapped_mm3   INTEGER NOT NULL,
+    created_at           TEXT NOT NULL,
+    UNIQUE (op_id, batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_backfill_ledger_batch
+    ON backfill_ledger(batch_id, ledger_id);
 """
 
 
@@ -3006,6 +3134,956 @@ def get_date_catalog_document(conn: sqlite3.Connection, catalog_id: str) -> dict
 
 
 # ---------------------------------------------------------------------------
+# 保护性回填（v1.3）：坐标压缩层状内核 + 料库批次 + 铺填/揭开事务动作
+# ---------------------------------------------------------------------------
+#
+# 现场模型（见任务说明）
+# --------------------
+# * 工作平面沿用剖面的半开整数毫米矩形 [x0,x1)×[y0,y1)；原剥取面（该剖面
+#   全部剥取回执矩形之并）为厚度零点，材料沿「向外」方向按整数毫米堆叠。
+# * 作业矩形必须整块落在已剥取区域内，可以跨多张回执（已取矩形两两无正面积
+#   交，相邻贴边合法）。
+# * 坐标压缩把所有剥取矩形与作业矩形的边收集排序，得到 O(边数²) 个原子单元；
+#   每个单元内各作业矩形的覆盖关系与层栈恒定。层栈为从内（原面）到外的
+#   层段列表 [{"batch_id","purpose","thickness_mm"}]，厚度为该层当前剩余厚度。
+# * 不变量：有材料处最内层恰为一层完整隔离料；隔离料只可能由一次铺填贴裸面
+#   形成（同一位置第二次铺隔离必因栈非空被拒）；填料只铺在已有隔离层处。
+#   揭开把每处栈从内侧截到统一保留总厚 T：禁止 0 < T < 隔离层厚（把完整
+#   隔离层切薄）；T≥隔离厚时只截填料（可部分揭掉填料）；T=0 全部取走
+#   （隔离层一并取走）。
+# * 体积 = 原子单元面积(mm²) × 层厚(mm)，成块整数运算；铺填体积恒等于
+#   作业矩形面积 × 正厚度（矩形内每处均匀铺设）。全程不逐毫米格、不逐
+#   体积单位展开，坐标与体积可达 SQLite 整数范围。
+# * 料库批次全局唯一、各剖面共用；余额三列满足
+#   initial = available + on_site + scrapped。铺填同事务扣 available、
+#   增 on_site；揭开后可复用批次按实际揭出体积记回 available（原批次），
+#   不可复用计入 scrapped，on_site 同步核减。现场状态与料库余额在同一
+#   BEGIN IMMEDIATE 事务内一起生效。
+
+
+def bf_parse_purpose(raw) -> str:
+    if not isinstance(raw, str):
+        raise ApiError(400, "invalid_purpose",
+                       "材料用途 purpose 必须是 isolation(隔离料) 或 fill(填料)")
+    mapped = BF_PURPOSE_FROM_INPUT.get(raw.strip().upper()) \
+        or BF_PURPOSE_FROM_INPUT.get(raw.strip())
+    if mapped is None:
+        raise ApiError(400, "invalid_purpose",
+                       f"无法识别材料用途 {raw!r}；请使用 isolation/隔离料 或 fill/填料")
+    return mapped
+
+
+def bf_parse_volume(value, field: str) -> int:
+    """解析正整数体积（mm³）；显式拒绝布尔/浮点/字符串/非正/超 64 位。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ApiError(400, "invalid_volume",
+                       f"字段 {field} 必须是正整数立方毫米（收到 {value!r}）")
+    if value <= 0:
+        raise ApiError(400, "invalid_volume",
+                       f"字段 {field} 必须是正整数（收到 {value}）")
+    if value > MAX_VOLUME_MM3:
+        raise ApiError(400, "volume_out_of_range",
+                       f"字段 {field}={value} 超出 SQLite 有符号 64 位整数上限 "
+                       f"{MAX_VOLUME_MM3} mm³；请按批次初始体积上限登记")
+    return value
+
+
+def bf_parse_thickness(value, field: str, *, allow_zero: bool = False) -> int:
+    """解析整数毫米厚度；铺填厚度为正，揭开保留厚度允许为 0。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ApiError(400, "invalid_thickness",
+                       f"字段 {field} 必须是整数毫米（收到 {value!r}）")
+    if value < 0 or (value == 0 and not allow_zero):
+        want = "非负" if allow_zero else "正"
+        raise ApiError(400, "invalid_thickness",
+                       f"字段 {field} 必须是{want}整数毫米（收到 {value}）")
+    if value > MAX_THICKNESS_MM:
+        raise ApiError(400, "thickness_out_of_range",
+                       f"字段 {field}={value} 超出允许厚度上限 ±{MAX_THICKNESS_MM} mm")
+    return value
+
+
+def bf_parse_reusable(raw) -> bool:
+    """解析「揭出后能否复用」布尔标记（接受 JSON bool 与常见写法）。"""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        if key in ("true", "yes", "y", "1", "reusable", "可复用", "复用", "是"):
+            return True
+        if key in ("false", "no", "n", "0", "non-reusable", "scrap",
+                   "不可复用", "不复用", "不能复用", "否", "报废"):
+            return False
+    raise ApiError(400, "invalid_reusable",
+                   "字段 reusable 必须是布尔值 true/false，表示该批次材料揭出后能否复用")
+
+
+def bf_batch_to_dict(row: sqlite3.Row) -> dict:
+    initial = int(row["initial_volume_mm3"])
+    available = int(row["available_volume_mm3"])
+    on_site = int(row["on_site_volume_mm3"])
+    scrapped = int(row["scrapped_volume_mm3"])
+    return {
+        "batch_id": row["batch_id"],
+        "purpose": row["purpose"],
+        "purpose_cn": BF_PURPOSE_CN[row["purpose"]],
+        "reusable": bool(row["reusable"]),
+        "initial_volume_mm3": initial,
+        "available_volume_mm3": available,
+        "on_site_volume_mm3": on_site,
+        "scrapped_volume_mm3": scrapped,
+        "conservation": {
+            "identity": "initial_volume_mm3 = available + on_site + scrapped",
+            "available_plus_on_site_plus_scrapped_mm3": available + on_site + scrapped,
+            "ok": initial == available + on_site + scrapped,
+        },
+        "note": row["note"],
+        "created_at": row["created_at"],
+    }
+
+
+def get_bf_batch_row(conn: sqlite3.Connection, batch_id: str):
+    return conn.execute("SELECT * FROM backfill_batches WHERE batch_id=?",
+                        (batch_id,)).fetchone()
+
+
+def bf_op_kernel_row(r: sqlite3.Row) -> dict:
+    return {
+        "op_id": r["op_id"],
+        "kind": r["kind"],
+        "rect": {"x0": r["x0"], "y0": r["y0"], "x1": r["x1"], "y1": r["y1"]},
+        "batch_id": r["batch_id"],
+        "thickness_mm": r["thickness_mm"],
+        "retain_thickness_mm": r["retain_thickness_mm"],
+        "op_seq": r["op_seq"],
+    }
+
+
+def bf_build_cells(extractions: list, op_rects: list, extra_rects: list = ()) -> list:
+    """
+    坐标压缩：收集剥取矩形、全部作业矩形与本次候选/查询矩形的边，
+    生成扁平原子单元列表。每个单元带 area、receipt_id（落入的已剥取回执，
+    至多一个）与空 layers（由 bf_replay 填充）。
+    """
+    xs_set, ys_set = set(), set()
+
+    def add_edges(r: dict):
+        xs_set.add(r["x0"])
+        xs_set.add(r["x1"])
+        ys_set.add(r["y0"])
+        ys_set.add(r["y1"])
+
+    for e in extractions:
+        add_edges(e["rect"])
+    for r in op_rects:
+        add_edges(r)
+    for r in extra_rects:
+        add_edges(r)
+
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+    cells = []
+    for j in range(len(ys) - 1):
+        ya, yb = ys[j], ys[j + 1]
+        for i in range(len(xs) - 1):
+            xa, xb = xs[i], xs[i + 1]
+            receipt_id = None
+            for e in extractions:
+                er = e["rect"]
+                # 所有相关边都在压缩坐标中，单元要么整块在内、要么整块在外。
+                if (er["x0"] <= xa and xb <= er["x1"]
+                        and er["y0"] <= ya and yb <= er["y1"]):
+                    receipt_id = e["receipt_id"]
+                    break
+            cells.append({
+                "x0": xa, "y0": ya, "x1": xb, "y1": yb,
+                "area": (xb - xa) * (yb - ya),
+                "receipt_id": receipt_id,
+                "layers": [],
+            })
+    return cells
+
+
+def bf_replay(cells: list, ops: list, batches: dict) -> list:
+    """
+    按 op_seq 顺序把已受理作业重放到单元层栈（纯整数、成块）。
+    历史作业在受理时已通过全部铺设/截切规则，故这里的揭开截断只做
+    「从内侧保留 T」的机械重放。
+    """
+    for op in ops:
+        r = op["rect"]
+        if op["kind"] == BF_KIND_PLACE:
+            purpose = batches[op["batch_id"]]["purpose"]
+            seg = {"batch_id": op["batch_id"], "purpose": purpose,
+                   "thickness_mm": int(op["thickness_mm"])}
+            for c in cells:
+                if rect_contains(r, c):
+                    c["layers"].append(dict(seg))
+        else:
+            target = int(op["retain_thickness_mm"])
+            for c in cells:
+                if not rect_contains(r, c):
+                    continue
+                kept = 0
+                new_layers = []
+                for seg in c["layers"]:
+                    keep = min(int(seg["thickness_mm"]), max(0, target - kept))
+                    if keep > 0:
+                        new_layers.append({
+                            "batch_id": seg["batch_id"],
+                            "purpose": seg["purpose"],
+                            "thickness_mm": keep,
+                        })
+                    kept += keep
+                c["layers"] = new_layers
+    return cells
+
+
+def bf_stack_sig(layers: list) -> tuple:
+    return tuple((s["batch_id"], s["purpose"], int(s["thickness_mm"])) for s in layers)
+
+
+def bf_layer_dicts(sig: tuple, batches: dict) -> list:
+    out = []
+    for seq, (bid, purpose, thick) in enumerate(sig, start=1):
+        brow = batches.get(bid)
+        out.append({
+            "seq": seq,
+            "batch_id": bid,
+            "purpose": purpose,
+            "purpose_cn": BF_PURPOSE_CN.get(purpose, purpose),
+            "thickness_mm": thick,
+            "reusable": bool(brow["reusable"]) if brow is not None else None,
+        })
+    return out
+
+
+def bf_regions(cells: list, batches: dict) -> list:
+    """把同「回执 + 完整层栈签名」的相邻原子单元合并为尽量大的矩形。"""
+    runs = merge_cells(
+        cells,
+        lambda c: (c["receipt_id"], bf_stack_sig(c["layers"])),
+    )
+    regions = []
+    for run in runs:
+        receipt_id, sig = run["label"]
+        regions.append({
+            "rect": run_rect(run),
+            "receipt_id": receipt_id,
+            "in_extraction": receipt_id is not None,
+            "total_thickness_mm": sum(item[2] for item in sig),
+            "layers": bf_layer_dicts(sig, batches),
+        })
+    regions.sort(key=lambda g: (g["rect"]["y0"], g["rect"]["x0"]))
+    return regions
+
+
+def _bf_load_scope(conn: sqlite3.Connection, body: dict):
+    """通用前置：解析 profile/矩形，加载剥取区域、全部回填作业与全局批次台账。"""
+    profile_id = require_text(body, "profile_id", 64)
+    prof = get_profile_row(conn, profile_id)
+    if prof is None:
+        raise ApiError(404, "profile_not_found",
+                       f"剖面 {profile_id} 不存在，请先登记剖面边界")
+    rect = parse_rect(body.get("rect"), "rect")
+    prof_rect = {"x0": prof["x0"], "y0": prof["y0"],
+                 "x1": prof["x1"], "y1": prof["y1"]}
+    if not rect_contains(prof_rect, rect):
+        raise ApiError(400, "rect_outside_profile",
+                       "回填作业矩形必须整块位于剖面固定边界内",
+                       details={"profile_bounds": prof_rect, "rect": rect})
+
+    ex_rows = conn.execute(
+        "SELECT receipt_id,x0,y0,x1,y1 FROM extractions WHERE profile_id=? "
+        "ORDER BY created_at, receipt_id", (profile_id,)).fetchall()
+    extractions = [{"receipt_id": r["receipt_id"],
+                    "rect": extraction_rect_from_row(r)} for r in ex_rows]
+
+    op_rows = conn.execute(
+        "SELECT * FROM backfill_ops WHERE profile_id=? ORDER BY op_seq",
+        (profile_id,)).fetchall()
+    ops = [bf_op_kernel_row(r) for r in op_rows]
+
+    batch_rows = conn.execute("SELECT * FROM backfill_batches ORDER BY batch_id").fetchall()
+    batches = {r["batch_id"]: r for r in batch_rows}
+    return profile_id, rect, extractions, ops, batches
+
+
+def _bf_scope_cells(cells: list, rect: dict) -> list:
+    return [c for c in cells if rect_contains(rect, c)]
+
+
+def _bf_ensure_scope_extracted(profile_id: str, rect: dict, scope_cells: list):
+    """作业范围必须完全属于已剥取区域；否则整笔 422 并给出去并后的越界子矩形。"""
+    outside = [c for c in scope_cells if c["receipt_id"] is None]
+    if not outside:
+        return sorted({c["receipt_id"] for c in scope_cells})
+    runs = merge_cells(outside, lambda c: 1)
+    outside_regions = [{"rect": run_rect(r)} for r in runs]
+    raise ApiError(
+        422, "backfill_scope_not_extracted",
+        "回填作业范围必须完全属于该剖面已经剥取的区域（可以跨多张回执）；"
+        "范围内存在从未剥取的部分，整笔拒绝，现场与料库均不变动",
+        details={
+            "profile_id": profile_id,
+            "rect": rect,
+            "outside_regions": outside_regions,
+            "rule": "作业矩形整块须被该剖面已登记剥取回执的矩形并集覆盖；"
+                    "半开矩形边缘/角点接触不算面积覆盖",
+        },
+    )
+
+
+def _bf_note(body: dict) -> str | None:
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        raise ApiError(400, "invalid_field", "note 必须是字符串")
+    note = note.strip() if isinstance(note, str) and note.strip() else None
+    if note and len(note) > 500:
+        raise ApiError(400, "invalid_field", "note 最长 500 字")
+    return note
+
+
+def _bf_insert_op(conn, *, op_id: str, profile_id: str, op_seq: int, kind: str,
+                  rect: dict, batch_id, thickness_mm, retain_mm, total_volume: int,
+                  receipt_ids: list, document: dict, note, req_id: str, now: str,
+                  lines: list, ledger: list):
+    """落作业主表 + 逐批次明细 + 余额台账（调用方已完成余额 UPDATE）。"""
+    conn.execute(
+        """INSERT INTO backfill_ops(op_id,profile_id,op_seq,kind,batch_id,
+                                    x0,y0,x1,y1,thickness_mm,retain_thickness_mm,
+                                    total_volume_mm3,crossed_receipts_json,
+                                    document_json,note,req_id,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (op_id, profile_id, op_seq, kind, batch_id,
+         rect["x0"], rect["y0"], rect["x1"], rect["y1"],
+         thickness_mm, retain_mm, total_volume,
+         json.dumps(receipt_ids, ensure_ascii=False, separators=(",", ":")),
+         json.dumps(document, ensure_ascii=False, separators=(",", ":")),
+         note, req_id, now),
+    )
+    for seq, ln in enumerate(lines, start=1):
+        conn.execute(
+            """INSERT INTO backfill_op_lines(op_id,seq,batch_id,purpose,
+                                             volume_mm3,disposition)
+               VALUES(?,?,?,?,?,?)""",
+            (op_id, seq, ln["batch_id"], ln["purpose"],
+             int(ln["volume_mm3"]), ln["disposition"]),
+        )
+    for mv in ledger:
+        conn.execute(
+            """INSERT INTO backfill_ledger(op_id,batch_id,delta_available_mm3,
+                                           delta_on_site_mm3,delta_scrapped_mm3,
+                                           created_at)
+               VALUES(?,?,?,?,?,?)""",
+            (op_id, mv["batch_id"], mv["d_available"], mv["d_on_site"],
+             mv["d_scrapped"], now),
+        )
+
+
+# ---- 料库批次登记 -----------------------------------------------------------
+
+def action_register_bf_batch(conn: sqlite3.Connection, body: dict):
+    batch_id = parse_id_field(
+        body.get("batch_id") or body.get("batch") or body.get("lot_id"),
+        "batch_id")
+    purpose = bf_parse_purpose(body.get("purpose"))
+    initial = bf_parse_volume(body.get("initial_volume_mm3",
+                                       body.get("initial_volume")),
+                              "initial_volume_mm3")
+    reusable = bf_parse_reusable(body.get("reusable"))
+    note = _bf_note(body)
+
+    if get_bf_batch_row(conn, batch_id) is not None:
+        raise ApiError(409, "backfill_batch_exists",
+                       f"料库批号 {batch_id} 已登记；唯一批号不可复用",
+                       details={"batch_id": batch_id})
+
+    now = now_iso()
+    req_id = body.get("req_id") or ""
+    conn.execute(
+        """INSERT INTO backfill_batches(batch_id,purpose,initial_volume_mm3,reusable,
+                                        available_volume_mm3,on_site_volume_mm3,
+                                        scrapped_volume_mm3,note,req_id,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (batch_id, purpose, initial, 1 if reusable else 0,
+         initial, 0, 0, note, req_id, now),
+    )
+    row = get_bf_batch_row(conn, batch_id)
+    return 201, {"batch": bf_batch_to_dict(row)}
+
+
+# ---- 铺填 -------------------------------------------------------------------
+
+def action_place_backfill(conn: sqlite3.Connection, body: dict):
+    profile_id, rect, extractions, ops, batches = _bf_load_scope(conn, body)
+    batch_id = parse_id_field(
+        body.get("batch_id") or body.get("batch") or body.get("lot_id"),
+        "batch_id")
+    thick_raw = body.get("thickness_mm")
+    if thick_raw is None:
+        thick_raw = body.get("thickness")
+    thickness = bf_parse_thickness(thick_raw, "thickness_mm")
+    note = _bf_note(body)
+    req_id = body.get("req_id") or ""
+
+    batch = batches.get(batch_id)
+    if batch is None:
+        raise ApiError(404, "backfill_batch_not_found",
+                       f"料库批次 {batch_id} 不存在；请先登记料库批号")
+    purpose = batch["purpose"]
+
+    cells = bf_build_cells(extractions, [o["rect"] for o in ops], extra_rects=[rect])
+    bf_replay(cells, ops, batches)
+    scope_cells = _bf_scope_cells(cells, rect)
+    if sum(c["area"] for c in scope_cells) != rect_area(rect):
+        raise ApiError(500, "geometry_partition_error",
+                       "回填范围压缩分区面积之和与矩形面积不一致")
+
+    receipt_ids = _bf_ensure_scope_extracted(profile_id, rect, scope_cells)
+
+    # 铺设条件：隔离料只可铺在裸露原面（每处栈空）；填料只可铺在已有隔离层处。
+    violating = []
+    if purpose == BF_PURPOSE_ISOLATION:
+        for c in scope_cells:
+            if c["layers"]:
+                violating.append(c)
+        if violating:
+            runs = merge_cells(
+                violating, lambda c: bf_stack_sig(c["layers"]))
+            vregions = []
+            for run in runs:
+                sig = run["label"]
+                vregions.append({
+                    "rect": run_rect(run),
+                    "current_total_thickness_mm": sum(t for _, _, t in sig),
+                    "current_layers": bf_layer_dicts(sig, batches),
+                })
+            raise ApiError(
+                422, "isolation_requires_bare_face",
+                "隔离料只可铺在裸露的原剥取面：范围内每处当前必须没有任何回填层；"
+                "存在已有层的位置，整笔拒绝（不扣料、不铺填）",
+                details={"profile_id": profile_id, "rect": rect,
+                         "batch_id": batch_id, "purpose": purpose,
+                         "violating_regions": vregions,
+                         "rule": "隔离层是紧贴原剥取面的第一层；已有回填层处不得再铺隔离料"},
+            )
+    else:
+        for c in scope_cells:
+            layers = c["layers"]
+            has_isolation = bool(layers) and \
+                layers[0]["purpose"] == BF_PURPOSE_ISOLATION
+            if not has_isolation:
+                violating.append(c)
+        if violating:
+            runs = merge_cells(
+                violating, lambda c: bf_stack_sig(c["layers"]))
+            vregions = []
+            for run in runs:
+                sig = run["label"]
+                vregions.append({
+                    "rect": run_rect(run),
+                    "current_total_thickness_mm": sum(t for _, _, t in sig),
+                    "current_layers": bf_layer_dicts(sig, batches),
+                })
+            raise ApiError(
+                422, "fill_requires_isolation_layer",
+                "填料只可铺在已有隔离层的位置：范围内每处都必须存在完整隔离层；"
+                "存在裸露原面或无隔离层位置，整笔拒绝（不扣料、不铺填）",
+                details={"profile_id": profile_id, "rect": rect,
+                         "batch_id": batch_id, "purpose": purpose,
+                         "violating_regions": vregions,
+                         "rule": "填料必须铺设在隔离料层之上；隔离料只能先铺在裸露原剥取面"},
+            )
+
+    # 所需体积 = 面积 × 厚度，一次扣足。
+    area = rect_area(rect)
+    volume = area * thickness
+    if volume > MAX_VOLUME_MM3:
+        raise ApiError(400, "volume_out_of_range",
+                       f"本次铺填体积 {volume} mm³ 超出持久化整数上限 "
+                       f"{MAX_VOLUME_MM3}；请减小矩形或厚度")
+    available = int(batch["available_volume_mm3"])
+    if volume > available:
+        raise ApiError(
+            409, "backfill_batch_volume_insufficient",
+            f"批次 {batch_id} 可用体积不足：本次需扣 {volume} mm³"
+            f"（面积 {area} mm² × 厚度 {thickness} mm），当前可用 {available} mm³；"
+            "整笔拒绝，现场与料库均不变动",
+            details={"batch_id": batch_id, "purpose": purpose,
+                     "area_mm2": area, "thickness_mm": thickness,
+                     "required_volume_mm3": volume,
+                     "available_volume_mm3": available,
+                     "shortfall_mm3": volume - available},
+        )
+
+    # ---- 全部校验通过：同事务落库（dispatch 另有 SAVEPOINT 兜底） ----
+    now = now_iso()
+    op_seq = conn.execute(
+        "SELECT COALESCE(MAX(op_seq),0)+1 FROM backfill_ops WHERE profile_id=?",
+        (profile_id,)).fetchone()[0]
+    op_id = "BF-" + uuid.uuid4().hex
+
+    for c in scope_cells:  # 内存栈追加，用于受理快照分区
+        c["layers"].append({"batch_id": batch_id, "purpose": purpose,
+                            "thickness_mm": thickness})
+    regions = bf_regions(scope_cells, batches)
+
+    conn.execute(
+        "UPDATE backfill_batches SET available_volume_mm3=available_volume_mm3-?, "
+        "on_site_volume_mm3=on_site_volume_mm3+? WHERE batch_id=?",
+        (volume, volume, batch_id))
+    if conn.execute("SELECT changes()").fetchone()[0] != 1:
+        raise ApiError(409, "backfill_batch_not_available",
+                       f"批次 {batch_id} 余额在受理时发生变化")
+
+    document = {
+        "op_id": op_id,
+        "profile_id": profile_id,
+        "op_seq": int(op_seq),
+        "kind": BF_KIND_PLACE,
+        "kind_cn": BF_KIND_CN[BF_KIND_PLACE],
+        "rect": rect,
+        "batch_id": batch_id,
+        "purpose": purpose,
+        "purpose_cn": BF_PURPOSE_CN[purpose],
+        "thickness_mm": thickness,
+        "area_mm2": area,
+        "total_volume_mm3": volume,
+        "crossed_receipt_ids": receipt_ids,
+        "note": note,
+        "req_id": req_id,
+        "created_at": now,
+        "lines": [{
+            "seq": 1, "batch_id": batch_id, "purpose": purpose,
+            "volume_mm3": volume, "disposition": BF_DISP_PLACED,
+        }],
+        "regions_after": regions,
+        "balance_after": bf_batch_to_dict(get_bf_batch_row(conn, batch_id)),
+    }
+    _bf_insert_op(
+        conn, op_id=op_id, profile_id=profile_id, op_seq=op_seq,
+        kind=BF_KIND_PLACE, rect=rect, batch_id=batch_id,
+        thickness_mm=thickness, retain_mm=None, total_volume=volume,
+        receipt_ids=receipt_ids, document=document, note=note, req_id=req_id,
+        now=now, lines=document["lines"],
+        ledger=[{"batch_id": batch_id, "d_available": -volume,
+                "d_on_site": volume, "d_scrapped": 0}],
+    )
+    return 201, {"operation": document,
+                 "batch": bf_batch_to_dict(get_bf_batch_row(conn, batch_id))}
+
+
+# ---- 揭开 -------------------------------------------------------------------
+
+def action_uncover_backfill(conn: sqlite3.Connection, body: dict):
+    profile_id, rect, extractions, ops, batches = _bf_load_scope(conn, body)
+    retain_raw = None
+    for _k in ("retain_thickness_mm", "retain_thickness", "retain",
+               "target_thickness_mm", "target_thickness",
+               "keep_thickness_mm", "keep_thickness", "keep",
+               "final_thickness_mm", "final_thickness"):
+        if body.get(_k) is not None:
+            retain_raw = body[_k]
+            break
+    retain = bf_parse_thickness(retain_raw, "retain_thickness_mm",
+                                allow_zero=True)
+    note = _bf_note(body)
+    req_id = body.get("req_id") or ""
+
+    cells = bf_build_cells(extractions, [o["rect"] for o in ops], extra_rects=[rect])
+    bf_replay(cells, ops, batches)
+    scope_cells = _bf_scope_cells(cells, rect)
+    if sum(c["area"] for c in scope_cells) != rect_area(rect):
+        raise ApiError(500, "geometry_partition_error",
+                       "揭开范围压缩分区面积之和与矩形面积不一致")
+
+    receipt_ids = _bf_ensure_scope_extracted(profile_id, rect, scope_cells)
+
+    # 逐单元判定原有厚度与隔离层完整性，同时按实际截切计算各批次揭出体积。
+    too_thick_cells = []      # 原厚 < 保留值
+    split_iso_cells = []      # 0 < T < 隔离层厚
+    plans = []                # (cell, post_layers, removed_segments)
+    removed_by_batch = {}
+    total_removed = 0
+
+    for c in scope_cells:
+        layers = c["layers"]
+        current_h = sum(int(s["thickness_mm"]) for s in layers)
+        if current_h < retain:
+            c["_violation"] = current_h
+            too_thick_cells.append(c)
+            continue
+        iso_thickness = 0
+        if layers and layers[0]["purpose"] == BF_PURPOSE_ISOLATION:
+            iso_thickness = int(layers[0]["thickness_mm"])
+        if 0 < retain < iso_thickness:
+            c["_violation"] = iso_thickness
+            split_iso_cells.append(c)
+            continue
+
+        kept = 0
+        post = []
+        removed_segs = []
+        for seg in layers:
+            seg_t = int(seg["thickness_mm"])
+            keep = min(seg_t, max(0, retain - kept))
+            removed_t = seg_t - keep
+            if removed_t > 0:
+                vol = removed_t * c["area"]
+                removed_segs.append({
+                    "batch_id": seg["batch_id"],
+                    "purpose": seg["purpose"],
+                    "thickness_removed_mm": removed_t,
+                    "volume_mm3": vol,
+                })
+                removed_by_batch[seg["batch_id"]] = \
+                    removed_by_batch.get(seg["batch_id"], 0) + vol
+                total_removed += vol
+            if keep > 0:
+                post.append({"batch_id": seg["batch_id"],
+                             "purpose": seg["purpose"], "thickness_mm": keep})
+            kept += keep
+        c["_removed_sig"] = (c["receipt_id"],
+                             tuple((s["batch_id"], s["purpose"],
+                                    s["thickness_removed_mm"]) for s in removed_segs))
+        plans.append((c, post, removed_segs))
+
+    if too_thick_cells:
+        runs = merge_cells(too_thick_cells, lambda c: c["_violation"])
+        vregions = [{
+            "rect": run_rect(run),
+            "current_total_thickness_mm": run["label"],
+            "requested_retain_thickness_mm": retain,
+        } for run in runs]
+        raise ApiError(
+            422, "uncover_retain_exceeds_thickness",
+            "揭开要求作业后统一保留的总厚度不得超过范围内每处的原有厚度；"
+            "存在原有厚度不足的位置，整笔拒绝（别处也不先揭开或入账）",
+            details={"profile_id": profile_id, "rect": rect,
+                     "retain_thickness_mm": retain,
+                     "violating_regions": vregions},
+        )
+
+    if split_iso_cells:
+        runs = merge_cells(split_iso_cells, lambda c: c["_violation"])
+        vregions = [{
+            "rect": run_rect(run),
+            "isolation_layer_thickness_mm": run["label"],
+            "requested_retain_thickness_mm": retain,
+            "rule": "任一点只能保留完整隔离层（保留总厚 ≥ 隔离层厚）或把隔离层"
+                    "一并取走（保留总厚 = 0）；不得把隔离层切薄",
+        } for run in runs]
+        raise ApiError(
+            422, "isolation_layer_cannot_be_split",
+            "揭开截切会把某点的完整隔离层切成不完整的内层：只允许揭掉部分填料，"
+            "或在该点把隔离层一并取走（保留厚度降到 0）；整笔拒绝",
+            details={"profile_id": profile_id, "rect": rect,
+                     "retain_thickness_mm": retain,
+                     "violating_regions": vregions},
+        )
+
+    if total_removed <= 0:
+        raise ApiError(
+            422, "nothing_to_uncover",
+            "本次揭开没有实际揭出任何材料：范围内每处原有总厚度都等于要求保留的"
+            "统一总厚度；请降低保留厚度后再办理",
+            details={"profile_id": profile_id, "rect": rect,
+                     "retain_thickness_mm": retain,
+                     "current_total_thickness_mm": retain},
+        )
+
+    # 逐原批次明细：可复用记回原批次可用量，其余计报废。
+    batch_details = []
+    for seq, bid in enumerate(sorted(removed_by_batch), start=1):
+        vol = int(removed_by_batch[bid])
+        brow = batches[bid]
+        reusable = bool(brow["reusable"])
+        disposition = BF_DISP_RETURNED if reusable else BF_DISP_SCRAPPED
+        batch_details.append({
+            "seq": seq,
+            "batch_id": bid,
+            "purpose": brow["purpose"],
+            "purpose_cn": BF_PURPOSE_CN[brow["purpose"]],
+            "reusable": reusable,
+            "removed_volume_mm3": vol,
+            "disposition": disposition,
+            "returned_volume_mm3": vol if reusable else 0,
+            "scrapped_volume_mm3": 0 if reusable else vol,
+        })
+
+    # 应用揭后栈（快照区域）。
+    for c, post, _removed in plans:
+        c["layers"] = post
+    post_regions = bf_regions(scope_cells, batches)
+
+    removed_cells = [c for c, _post, rs in plans if rs]
+    removed_regions = []
+    for run in merge_cells(removed_cells, lambda c: c["_removed_sig"]):
+        rid, sig = run["label"]
+        rrect = run_rect(run)
+        rarea = rect_area(rrect)
+        rlayers = []
+        by_batch = {}
+        for i, (bid, purpose, removed_t) in enumerate(sig, start=1):
+            vol = removed_t * rarea
+            rlayers.append({
+                "seq": i, "batch_id": bid, "purpose": purpose,
+                "purpose_cn": BF_PURPOSE_CN.get(purpose, purpose),
+                "thickness_removed_mm": removed_t, "volume_mm3": vol,
+            })
+            by_batch[bid] = by_batch.get(bid, 0) + vol
+        removed_regions.append({
+            "rect": rrect,
+            "receipt_id": rid,
+            "removed_layers": rlayers,
+            "removed_volume_by_batch_mm3": by_batch,
+            "removed_volume_mm3": sum(by_batch.values()),
+        })
+    removed_regions.sort(key=lambda g: (g["rect"]["y0"], g["rect"]["x0"]))
+
+    # ---- 同事务更新料库余额、作业、明细与台账 ----
+    now = now_iso()
+    op_seq = conn.execute(
+        "SELECT COALESCE(MAX(op_seq),0)+1 FROM backfill_ops WHERE profile_id=?",
+        (profile_id,)).fetchone()[0]
+    op_id = "BF-" + uuid.uuid4().hex
+
+    ledger = []
+    lines = []
+    for d in batch_details:
+        bid, vol = d["batch_id"], d["removed_volume_mm3"]
+        if d["disposition"] == BF_DISP_RETURNED:
+            conn.execute(
+                "UPDATE backfill_batches SET on_site_volume_mm3=on_site_volume_mm3-?, "
+                "available_volume_mm3=available_volume_mm3+? WHERE batch_id=?",
+                (vol, vol, bid))
+            ledger.append({"batch_id": bid, "d_available": vol,
+                           "d_on_site": -vol, "d_scrapped": 0})
+        else:
+            conn.execute(
+                "UPDATE backfill_batches SET on_site_volume_mm3=on_site_volume_mm3-?, "
+                "scrapped_volume_mm3=scrapped_volume_mm3+? WHERE batch_id=?",
+                (vol, vol, bid))
+            ledger.append({"batch_id": bid, "d_available": 0,
+                           "d_on_site": -vol, "d_scrapped": vol})
+        if conn.execute("SELECT changes()").fetchone()[0] != 1:
+            raise ApiError(409, "backfill_batch_not_available",
+                           f"批次 {bid} 余额在受理时发生变化")
+        lines.append({"seq": d["seq"], "batch_id": bid, "purpose": d["purpose"],
+                      "volume_mm3": vol, "disposition": d["disposition"]})
+
+    balances_after = {
+        d["batch_id"]: bf_batch_to_dict(get_bf_batch_row(conn, d["batch_id"]))
+        for d in batch_details
+    }
+    document = {
+        "op_id": op_id,
+        "profile_id": profile_id,
+        "op_seq": int(op_seq),
+        "kind": BF_KIND_UNCOVER,
+        "kind_cn": BF_KIND_CN[BF_KIND_UNCOVER],
+        "rect": rect,
+        "retain_thickness_mm": retain,
+        "area_mm2": rect_area(rect),
+        "total_removed_volume_mm3": total_removed,
+        "crossed_receipt_ids": receipt_ids,
+        "note": note,
+        "req_id": req_id,
+        "created_at": now,
+        "batch_details": batch_details,
+        "lines": lines,
+        "removed_regions": removed_regions,
+        "regions_after": post_regions,
+        "balances_after": balances_after,
+        "accounting": {
+            "rule": "按各层段实际揭除厚度×原子单元面积归集到原铺填批次；"
+                    "可复用批次记回原批次可用量，不可复用计报废",
+            "returned_volume_mm3": sum(d["returned_volume_mm3"] for d in batch_details),
+            "scrapped_volume_mm3": sum(d["scrapped_volume_mm3"] for d in batch_details),
+        },
+    }
+    _bf_insert_op(
+        conn, op_id=op_id, profile_id=profile_id, op_seq=op_seq,
+        kind=BF_KIND_UNCOVER, rect=rect, batch_id=None,
+        thickness_mm=None, retain_mm=retain, total_volume=total_removed,
+        receipt_ids=receipt_ids, document=document, note=note, req_id=req_id,
+        now=now, lines=lines, ledger=ledger,
+    )
+    return 201, {"operation": document, "batches": balances_after}
+
+
+# ---- 查询：领班按矩形查当前层状现场 ------------------------------------------
+
+def build_bf_query(conn: sqlite3.Connection, profile_id: str, qrect):
+    prof = get_profile_row(conn, profile_id)
+    if prof is None:
+        raise ApiError(404, "profile_not_found", f"剖面 {profile_id} 不存在")
+    prof_rect = {"x0": prof["x0"], "y0": prof["y0"],
+                 "x1": prof["x1"], "y1": prof["y1"]}
+    if qrect is None:
+        qrect = dict(prof_rect)
+    elif not rect_contains(prof_rect, qrect):
+        raise ApiError(400, "query_rect_outside_profile",
+                       "查询范围必须位于剖面固定边界内（缺省查询整个剖面）",
+                       details={"profile_bounds": prof_rect})
+
+    ex_rows = conn.execute(
+        "SELECT receipt_id,x0,y0,x1,y1 FROM extractions WHERE profile_id=? "
+        "ORDER BY created_at, receipt_id", (profile_id,)).fetchall()
+    extractions = [{"receipt_id": r["receipt_id"],
+                    "rect": extraction_rect_from_row(r)} for r in ex_rows]
+    op_rows = conn.execute(
+        "SELECT * FROM backfill_ops WHERE profile_id=? ORDER BY op_seq",
+        (profile_id,)).fetchall()
+    ops = [bf_op_kernel_row(r) for r in op_rows]
+    batch_rows = conn.execute("SELECT * FROM backfill_batches ORDER BY batch_id").fetchall()
+    batches = {r["batch_id"]: r for r in batch_rows}
+
+    cells = bf_build_cells(extractions, [o["rect"] for o in ops], extra_rects=[qrect])
+    bf_replay(cells, ops, batches)
+    scope_cells = _bf_scope_cells(cells, qrect)
+    regions = bf_regions(scope_cells, batches)
+
+    volume_by_batch = {}
+    area_within = 0
+    receipt_ids = set()
+    for c in scope_cells:
+        if c["receipt_id"] is not None:
+            area_within += c["area"]
+            receipt_ids.add(c["receipt_id"])
+        for seg in c["layers"]:
+            v = int(seg["thickness_mm"]) * c["area"]
+            volume_by_batch[seg["batch_id"]] = \
+                volume_by_batch.get(seg["batch_id"], 0) + v
+
+    batch_volumes = []
+    for bid in sorted(volume_by_batch):
+        brow = batches.get(bid)
+        batch_volumes.append({
+            "batch_id": bid,
+            "purpose": brow["purpose"] if brow is not None else None,
+            "purpose_cn": BF_PURPOSE_CN.get(brow["purpose"]) if brow is not None else None,
+            "reusable": bool(brow["reusable"]) if brow is not None else None,
+            "on_site_volume_in_range_mm3": int(volume_by_batch[bid]),
+        })
+
+    range_area = rect_area(qrect)
+    partition_area = sum(rect_area(r["rect"]) for r in regions)
+    return {
+        "service": SERVICE_NAME,
+        "subsystem": "protective-backfill",
+        "profile_id": profile_id,
+        "range": qrect,
+        "half_open": True,
+        "thickness_origin": "原剥取面（剥取回执矩形并集）为厚度零点，向外量整数毫米",
+        "generated_at": now_iso(),
+        "rule": "regions 为坐标压缩后按「回执+从内到外层栈」合并的完整分区；"
+                "layers 按从内到外顺序给出当前各层批次、用途与剩余厚度；"
+                "体积按原子单元面积×层厚成块计算，不逐毫米展开。",
+        "regions": regions,
+        "crossed_receipt_ids": sorted(receipt_ids),
+        "areas_mm2": {
+            "range_mm2": range_area,
+            "within_extraction_mm2": area_within,
+            "outside_extraction_mm2": range_area - area_within,
+            "partition_regions_sum_mm2": partition_area,
+            "area_conserved": partition_area == range_area,
+        },
+        "volume_by_batch_mm3": batch_volumes,
+        "volume_total_mm3": sum(volume_by_batch.values()),
+    }
+
+
+# ---- 查询：料库台账与作业单据 -----------------------------------------------
+
+def list_bf_batches(conn: sqlite3.Connection) -> dict:
+    rows = conn.execute(
+        "SELECT * FROM backfill_batches ORDER BY created_at, batch_id").fetchall()
+    batches = [bf_batch_to_dict(r) for r in rows]
+    totals = {
+        "batch_count": len(batches),
+        "initial_volume_mm3": sum(b["initial_volume_mm3"] for b in batches),
+        "available_volume_mm3": sum(b["available_volume_mm3"] for b in batches),
+        "on_site_volume_mm3": sum(b["on_site_volume_mm3"] for b in batches),
+        "scrapped_volume_mm3": sum(b["scrapped_volume_mm3"] for b in batches),
+        "all_conservation_ok": all(b["conservation"]["ok"] for b in batches),
+    }
+    return {"batches": batches, "totals": totals}
+
+
+def get_bf_batch_detail(conn: sqlite3.Connection, batch_id: str) -> dict:
+    row = get_bf_batch_row(conn, batch_id)
+    if row is None:
+        raise ApiError(404, "backfill_batch_not_found", f"料库批次 {batch_id} 不存在")
+    mv_rows = conn.execute(
+        """SELECT l.ledger_id, l.op_id, l.delta_available_mm3,
+                  l.delta_on_site_mm3, l.delta_scrapped_mm3, l.created_at,
+                  o.kind AS op_kind, o.profile_id, o.op_seq,
+                  o.x0 AS ox0, o.y0 AS oy0, o.x1 AS ox1, o.y1 AS oy1,
+                  o.total_volume_mm3 AS op_total_volume
+           FROM backfill_ledger l
+           JOIN backfill_ops o ON o.op_id = l.op_id
+           WHERE l.batch_id=? ORDER BY l.ledger_id DESC""",
+        (batch_id,)).fetchall()
+    movements = [{
+        "ledger_id": r["ledger_id"],
+        "op_id": r["op_id"],
+        "kind": r["op_kind"],
+        "kind_cn": BF_KIND_CN[r["op_kind"]],
+        "profile_id": r["profile_id"],
+        "op_seq": r["op_seq"],
+        "rect": {"x0": r["ox0"], "y0": r["oy0"], "x1": r["ox1"], "y1": r["oy1"]},
+        "op_total_volume_mm3": int(r["op_total_volume"]),
+        "delta_available_mm3": int(r["delta_available_mm3"]),
+        "delta_on_site_mm3": int(r["delta_on_site_mm3"]),
+        "delta_scrapped_mm3": int(r["delta_scrapped_mm3"]),
+        "created_at": r["created_at"],
+    } for r in mv_rows]
+    return {"batch": bf_batch_to_dict(row), "movements": movements}
+
+
+def list_bf_operations(conn: sqlite3.Connection, profile_id: str = None) -> dict:
+    if profile_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM backfill_ops WHERE profile_id=? ORDER BY op_seq",
+            (profile_id,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM backfill_ops ORDER BY created_at, op_id").fetchall()
+    operations = []
+    for r in rows:
+        operations.append({
+            "op_id": r["op_id"],
+            "profile_id": r["profile_id"],
+            "op_seq": int(r["op_seq"]),
+            "kind": r["kind"],
+            "kind_cn": BF_KIND_CN[r["kind"]],
+            "rect": {"x0": r["x0"], "y0": r["y0"], "x1": r["x1"], "y1": r["y1"]},
+            "batch_id": r["batch_id"],
+            "thickness_mm": r["thickness_mm"],
+            "retain_thickness_mm": r["retain_thickness_mm"],
+            "total_volume_mm3": int(r["total_volume_mm3"]),
+            "crossed_receipt_ids": json.loads(r["crossed_receipts_json"]),
+            "note": r["note"],
+            "req_id": r["req_id"],
+            "created_at": r["created_at"],
+        })
+    return {"operations": operations}
+
+
+def get_bf_operation(conn: sqlite3.Connection, op_id: str) -> dict:
+    row = conn.execute("SELECT * FROM backfill_ops WHERE op_id=?",
+                       (op_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "backfill_operation_not_found",
+                       f"回填作业 {op_id} 不存在")
+    return {"operation": json.loads(row["document_json"])}
+
+
+# ---------------------------------------------------------------------------
 # HTTP 处理
 # ---------------------------------------------------------------------------
 
@@ -3186,6 +4264,16 @@ class ArchaeoHandler(BaseHTTPRequestHandler):
                             "GET  /api/date-catalogs/<catalog_id>",
                             "GET  /api/profiles/<profile_id>/date-samples",
                             "GET  /api/profiles/<profile_id>/date-catalogs",
+                            "POST /api/backfill/batches",
+                            "GET  /api/backfill/batches",
+                            "GET  /api/backfill/batches/<batch_id>",
+                            "POST /api/backfill/placements (alias /place,/lay)",
+                            "POST /api/backfill/uncovers (alias /uncover)",
+                            "GET  /api/backfill/query?profile_id=<id>&x0=&y0=&x1=&y1=",
+                            "GET  /api/backfill/operations?profile_id=<id>",
+                            "GET  /api/backfill/operations/<op_id>",
+                            "GET  /api/profiles/<profile_id>/backfill[ /query][?rect]",
+                            "GET  /api/profiles/<profile_id>/backfill/operations/<op_id>",
                         ],
                     })
                     return
@@ -3361,6 +4449,68 @@ class ArchaeoHandler(BaseHTTPRequestHandler):
                     self.send_json(200, {"catalog": doc})
                     return
 
+                # ---- 保护性回填子系统查询 ----
+                if path == "/api/backfill/batches":
+                    self.send_json(200, list_bf_batches(conn))
+                    return
+
+                if path.startswith("/api/backfill/batches/"):
+                    bid = path[len("/api/backfill/batches/"):].strip("/")
+                    if not bid or "/" in bid:
+                        raise ApiError(404, "not_found", f"路径 {path} 不存在")
+                    self.send_json(200, get_bf_batch_detail(conn, bid))
+                    return
+
+                if path == "/api/backfill/operations":
+                    pid = qs.get("profile_id", [None])[0]
+                    self.send_json(200, list_bf_operations(conn, pid))
+                    return
+
+                if path.startswith("/api/backfill/operations/"):
+                    oid = path[len("/api/backfill/operations/"):].strip("/")
+                    if not oid or "/" in oid:
+                        raise ApiError(404, "not_found", f"路径 {path} 不存在")
+                    self.send_json(200, get_bf_operation(conn, oid))
+                    return
+
+                if path == "/api/backfill/query":
+                    pid = qs.get("profile_id", [None])[0]
+                    if not pid:
+                        raise ApiError(400, "missing_field",
+                                       "回填层状查询必须提供 profile_id 查询参数")
+                    qrect = parse_rect_from_query(qs)
+                    self.send_json(200, build_bf_query(conn, pid, qrect))
+                    return
+
+                if path.startswith("/api/backfill/"):
+                    raise ApiError(404, "not_found", f"路径 {path} 不存在")
+
+                # 剖面作用域别名，与 /api/profiles/<pid>/query 等既有风格一致：
+                #   GET /api/profiles/<pid>/backfill[?rect...]
+                #   GET /api/profiles/<pid>/backfill/operations
+                #   GET /api/profiles/<pid>/backfill/operations/<op_id>
+                if path.startswith("/api/profiles/") and "/backfill" in path:
+                    rest = path[len("/api/profiles/"):].strip("/")
+                    parts = [p for p in rest.split("/") if p != ""]
+                    if len(parts) == 2 and parts[1] == "backfill":
+                        qrect = parse_rect_from_query(qs)
+                        self.send_json(200, build_bf_query(conn, parts[0], qrect))
+                        return
+                    if len(parts) == 3 and parts[1] == "backfill" \
+                            and parts[2] == "query":
+                        qrect = parse_rect_from_query(qs)
+                        self.send_json(200, build_bf_query(conn, parts[0], qrect))
+                        return
+                    if len(parts) == 3 and parts[1] == "backfill" \
+                            and parts[2] == "operations":
+                        self.send_json(200, list_bf_operations(conn, parts[0]))
+                        return
+                    if len(parts) == 4 and parts[1] == "backfill" \
+                            and parts[2] == "operations":
+                        self.send_json(200, get_bf_operation(conn, parts[3]))
+                        return
+                    raise ApiError(404, "not_found", f"路径 {path} 不存在")
+
                 if path.startswith("/api/images/") and path.endswith("/verify") is False \
                         and path.endswith("/condemn") is False:
                     rest = path[len("/api/images/"):].strip("/")
@@ -3483,6 +4633,18 @@ class ArchaeoHandler(BaseHTTPRequestHandler):
                     self.dispatch_write(
                         lambda c, b: action_correct_date_result(c, sample_id, b), body)
                     return
+
+            # ---- 保护性回填子系统写接口 ----
+            if path == "/api/backfill/batches":
+                self.dispatch_write(action_register_bf_batch, body)
+                return
+            if path in ("/api/backfill/placements", "/api/backfill/place",
+                        "/api/backfill/lay"):
+                self.dispatch_write(action_place_backfill, body)
+                return
+            if path in ("/api/backfill/uncovers", "/api/backfill/uncover"):
+                self.dispatch_write(action_uncover_backfill, body)
+                return
 
             # /api/images/<id>/verify | /condemn
             prefix = "/api/images/"
