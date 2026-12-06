@@ -39,11 +39,19 @@ from urllib.parse import parse_qs, unquote, urlparse
 COORD_LIMIT = 10 ** 12          # 单坐标上限（毫米），约 1000 km，远超工地尺度
 MAX_BODY_BYTES = 2 * 1024 * 1024
 SERVICE_NAME = "archaeo-site-evidence"
-SERVICE_VERSION = "1.1.0"
+SERVICE_VERSION = "1.2.0"
 
 # 土样称重为正整数毫克；SQLite INTEGER 有符号 64 位上限，显式校验以避免绑定溢出。
 MAX_WEIGHT_MG = 2 ** 63 - 1
 MAX_ID_LEN = 96
+
+# 年代编目：整数日历年允许的绝对范围（远超考古/地质年代尺度；区间运算本身不逐年份枚举）。
+YEAR_LIMIT = 10 ** 12
+
+# 取样年代结果状态：measured=有有效闭区间测量；none=没有可用年代（不约束年份）。
+DATE_SAMPLE_MEASURED = "measured"
+DATE_SAMPLE_NONE = "none"
+CATALOG_ISSUED = "issued"
 
 # 盒生命周期：在库未锁定 -> 被检测单锁定(待交接) -> 交接离库；
 # 或在混合/分装操作中整盒投入而退役（由新盒接续）。撤回锁定则回到 active。
@@ -521,6 +529,72 @@ CREATE TABLE IF NOT EXISTS test_order_boxes (
     UNIQUE (order_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_order_boxes_box ON test_order_boxes(box_id);
+
+-- ===========================================================================
+-- 剖面年代编目（v1.2 新增）：实验室取样与年代结果 -> 档案员签发不可变年代目录
+-- ===========================================================================
+
+-- 实验室对「已确认交接(handed)」盒登记的一次取样：取样编号全局唯一；
+-- used_mg 为实际使用的正整数毫克；同盒各次取样互不重叠，累计不得超过盒重
+-- （事务内强校验）。取样身份/盒/质量登记后不变；年代结果通过版本表更正。
+CREATE TABLE IF NOT EXISTS date_samples (
+    sample_id        TEXT PRIMARY KEY,
+    profile_id       TEXT NOT NULL REFERENCES profiles(profile_id),
+    box_id           TEXT NOT NULL REFERENCES sample_boxes(box_id),
+    used_mg          INTEGER NOT NULL CHECK (used_mg > 0),
+    date_status      TEXT NOT NULL DEFAULT 'none'
+                     CHECK (date_status IN ('measured','none')),
+    current_version  INTEGER NOT NULL DEFAULT 1 CHECK (current_version >= 1),
+    note             TEXT,
+    req_id           TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_date_samples_profile ON date_samples(profile_id);
+CREATE INDEX IF NOT EXISTS idx_date_samples_box ON date_samples(box_id);
+
+-- 取样年代结果的追加式版本：首次登记为 version=1；每次更正/撤销追加新版本，
+-- 旧版本永久保留（目录快照与取样详情可追查当时采用的实验室依据）。
+CREATE TABLE IF NOT EXISTS date_sample_versions (
+    sample_id    TEXT NOT NULL REFERENCES date_samples(sample_id),
+    version      INTEGER NOT NULL CHECK (version >= 1),
+    date_status  TEXT NOT NULL CHECK (date_status IN ('measured','none')),
+    note         TEXT,
+    req_id       TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (sample_id, version)
+);
+
+-- 某版本年代结果的若干闭区间（整数日历年，闭区间；可有多段、段间空档保留）。
+CREATE TABLE IF NOT EXISTS date_sample_intervals (
+    sample_id  TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    seq        INTEGER NOT NULL,
+    year_lo    INTEGER NOT NULL,
+    year_hi    INTEGER NOT NULL,
+    PRIMARY KEY (sample_id, version, seq),
+    FOREIGN KEY (sample_id, version)
+        REFERENCES date_sample_versions(sample_id, version),
+    CHECK (year_lo <= year_hi)
+);
+CREATE INDEX IF NOT EXISTS idx_date_sample_intervals_sample
+    ON date_sample_intervals(sample_id, version);
+
+-- 档案员签发的年代目录：整份目录文档（含研究条件、每张回执可能年份区间、
+-- 当时采用的取样与年代结果快照、完整解释见证）原样存入 document_json，
+-- 之后更正实验室记录绝不改写已签发目录。
+CREATE TABLE IF NOT EXISTS date_catalogs (
+    catalog_id       TEXT PRIMARY KEY,
+    profile_id       TEXT NOT NULL REFERENCES profiles(profile_id),
+    req_id           TEXT NOT NULL,
+    study_lo         INTEGER NOT NULL,
+    study_hi         INTEGER NOT NULL,
+    conditions_json  TEXT NOT NULL,
+    document_json    TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_date_catalogs_profile
+    ON date_catalogs(profile_id, created_at);
 """
 
 
@@ -1779,6 +1853,1159 @@ def build_sample_reserves_response(conn: sqlite3.Connection, profile_id: str) ->
 
 
 # ---------------------------------------------------------------------------
+# 剖面年代编目（v1.2）：实验室取样/年代结果 + 档案员年代目录签发
+# ---------------------------------------------------------------------------
+#
+# 业务模型（见任务说明）
+# --------------------
+# * 实验室只能对「已确认交接(handed)」的盒登记取样：sample_id 唯一、used_mg 为
+#   正整数毫克；同盒各次取样是互不重叠的同源 aliquots，累计质量不得超过盒重
+#   （登记事务内强校验）。取样的盒/质量登记后不变；年代结果可多次更正或撤销
+#   （追加版本，不释放材料、不改变「每次取样必来自某一张回执」的事实）。
+# * 一次取样已确认来自该剖面某张剥取回执，但具体回执未知。有效年代测量给出
+#   若干整数日历年闭区间（允许多段、段间空档），约束其来源回执的年份；
+#   标为 none 的取样无年代约束，但仍占用材料、仍须有同源来源。
+# * 档案员签发目录时给出：本次研究年份范围（全局闭区间）、个别回执更窄界限、
+#   若干「A 严格早于 B」的先后约束。目录对每张回执输出「在至少一份完整解释中
+#   可取」的全部年份，连续年份合并为闭区间、空档保留。
+# * 完整解释 = 每张回执一个年份 + 一套满足历次混合/分装按来源守恒、每盒各来源
+#   质量之和等于盒重的整数毫克来源分配，使全部取样都能从对应盒取得足量且互不
+#   重叠的同源材料，且现行测量与档案员限制同时满足。
+#
+# 算法（不逐毫克、不逐年份枚举）
+# -----------------------------
+# 材料侧：对给定「取样→回执」绑定，每个回执 R 单独建整数流网络（复用与留样
+# 保证相同的 DAG 拓扑），并把取样需求作为终端盒边 B→t 的下界 D_(B,R)；
+# 用带下界变换的 Dinic 最大流（容量成块推进，与毫克数值大小无关）判定。
+# 随机穷举 oracle（test_dating.py）验证：逐回执下界流全部可行 ⇔ 存在满足
+# 全部盒重等式的联合整数来源分配（运输补全定理，与土样流内核同一论证）。
+# 年份侧：每个回执的候选域是若干闭区间之并（研究范围 ∩ 个别界限 ∩ 绑定到该
+# 回执的全部测量区间并的交）；先后约束是 DAG 上的严格不等式 y_u<y_v。
+# 对「每个变量选一个区间分量」的每种分量组合，用拓扑序前向最长链下界
+# L_v=max(lo_v, L_pred+1) 与逆拓扑后向上界 U_v=min(hi_v, U_succ-1) 做
+# 两趟差分边界 DP，[L_v,U_v] 即该分量组合下 v 的精确投影；所有分量组合取并
+# 即得精确区间并投影（端点只来自输入端点与不超过回执数的链长偏移）。
+# 顶层：按 MRV 顺序对取样绑定做记忆化 DFS；状态键为 (深度, 累计需求签名,
+# 各回执当前年份域签名)，材料判定与年份投影均按签名缓存；对所有可行绑定世界
+# 的投影取并，得到每张回执的全部可能年份。另跑一次首解 DFS 取一份具体完整
+# 解释（绑定 + 年份 + 材料流凭证）写入目录快照供追查。
+# 结构离散选择（取样→回执、区间分量）的数量只与回执/取样/区间条数有关，
+# 与年份跨度、毫克量级无关；测试含 10^12 mg 与 10^9 年跨度用例。
+
+_YEAR_LO_KEYS = ("lo", "year_lo", "year_min", "min_year", "start",
+                 "year_start", "year_from", "from_year", "min")
+_YEAR_HI_KEYS = ("hi", "year_hi", "year_max", "max_year", "end",
+                 "year_end", "year_to", "to_year", "max")
+_YEAR_RANGE_FIELDS = (
+    "study_year_range", "study_range", "year_range", "study_years",
+    "range", "years",
+)
+_RECEIPT_LIMIT_FIELDS = (
+    "receipt_year_limits", "receipt_limits", "year_limits",
+    "per_receipt_year_limits", "receipt_bounds",
+)
+_ORDERING_FIELDS = (
+    "ordering", "strict_ordering", "order_constraints", "precedence",
+    "must_precede", "year_ordering", "before_after",
+)
+_EARLIER_KEYS = ("earlier_receipt_id", "earlier", "before", "prior",
+                 "from_receipt_id", "from", "a", "earlier_id")
+_LATER_KEYS = ("later_receipt_id", "later", "after", "following",
+               "to_receipt_id", "to", "b", "later_id")
+_DATE_RESULT_STATUSES = {
+    "measured": DATE_SAMPLE_MEASURED, "dated": DATE_SAMPLE_MEASURED,
+    "has_date": DATE_SAMPLE_MEASURED, "measurement": DATE_SAMPLE_MEASURED,
+    "有": DATE_SAMPLE_MEASURED, "有年代": DATE_SAMPLE_MEASURED,
+    "测量": DATE_SAMPLE_MEASURED, "已测": DATE_SAMPLE_MEASURED,
+    "none": DATE_SAMPLE_NONE, "undated": DATE_SAMPLE_NONE,
+    "no_date": DATE_SAMPLE_NONE, "no_age": DATE_SAMPLE_NONE,
+    "无": DATE_SAMPLE_NONE, "没有可用年代": DATE_SAMPLE_NONE,
+    "无年代": DATE_SAMPLE_NONE, "未测": DATE_SAMPLE_NONE,
+}
+_MISSING = object()
+
+
+def parse_year_int(v, field: str) -> int:
+    """解析整数日历年；显式拒绝布尔、浮点、字符串与超范围值。"""
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ApiError(400, "invalid_year",
+                       f"字段 {field} 必须是整数日历年（收到 {v!r}）")
+    if abs(v) > YEAR_LIMIT:
+        raise ApiError(400, "year_out_of_range",
+                       f"字段 {field}={v} 超出允许范围 ±{YEAR_LIMIT}")
+    return v
+
+
+def _year_pair(raw, field: str) -> tuple:
+    """把 [lo,hi] 或 {lo/start/... , hi/end/...} 解析为 (lo,hi)。"""
+    if isinstance(raw, (list, tuple)):
+        if len(raw) != 2:
+            raise ApiError(400, "invalid_year_interval",
+                           f"字段 {field} 必须是 [起年, 止年] 两个整数（收到 {raw!r}）")
+        lo, hi = parse_year_int(raw[0], f"{field}[0]"), parse_year_int(raw[1], f"{field}[1]")
+    elif isinstance(raw, dict):
+        lo_v = next((raw[k] for k in _YEAR_LO_KEYS if k in raw), _MISSING)
+        hi_v = next((raw[k] for k in _YEAR_HI_KEYS if k in raw), _MISSING)
+        if lo_v is _MISSING or hi_v is _MISSING:
+            raise ApiError(400, "invalid_year_interval",
+                           f"字段 {field} 的区间对象必须同时给出起年与止年"
+                           f"（支持 {_YEAR_LO_KEYS[0]}/{_YEAR_HI_KEYS[0]} 等键）")
+        lo, hi = parse_year_int(lo_v, f"{field}.lo"), parse_year_int(hi_v, f"{field}.hi")
+    else:
+        raise ApiError(400, "invalid_year_interval",
+                       f"字段 {field} 必须是 [起年, 止年] 数组或区间对象（收到 {raw!r}）")
+    if lo > hi:
+        raise ApiError(400, "invalid_year_interval",
+                       f"字段 {field} 的起年 {lo} 不得晚于止年 {hi}")
+    return lo, hi
+
+
+def merge_year_intervals(ivs) -> list:
+    """合并整数闭区间；重叠或首尾相邻（[a,b] 与 [b+1,c]）的段合并，空档保留。"""
+    cleaned = []
+    for iv in ivs:
+        a, b = iv
+        if a <= b:
+            cleaned.append((int(a), int(b)))
+    cleaned.sort()
+    out = []
+    for a, b in cleaned:
+        if out and a <= out[-1][1] + 1:
+            if b > out[-1][1]:
+                out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
+
+
+def intersect_year_unions(u1: list, u2: list) -> list:
+    """两个闭区间并的交（结果仍为合并后的区间并）。"""
+    out = []
+    i = j = 0
+    while i < len(u1) and j < len(u2):
+        a = max(u1[i][0], u2[j][0])
+        b = min(u1[i][1], u2[j][1])
+        if a <= b:
+            out.append((a, b))
+        if u1[i][1] < u2[j][1]:
+            i += 1
+        else:
+            j += 1
+    return merge_year_intervals(out)
+
+
+def union_year_unions(us) -> list:
+    return merge_year_intervals([iv for u in us for iv in u])
+
+
+def parse_year_intervals(raw, field: str) -> list:
+    """解析若干闭区间（非空数组），返回规范化合并后的区间并。"""
+    if not isinstance(raw, list) or not raw:
+        raise ApiError(400, "invalid_year_intervals",
+                       f"字段 {field} 必须是非空区间数组，如 [[1900,1950],[1960,1980]]")
+    ivs = [_year_pair(item, f"{field}[{i}]") for i, item in enumerate(raw)]
+    return merge_year_intervals(ivs)
+
+
+def parse_id_field(value, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, "invalid_field", f"字段 {field} 必须是非空字符串编号")
+    vid = value.strip()
+    if len(vid) > MAX_ID_LEN or any(ord(ch) < 32 for ch in vid) or "/" in vid:
+        raise ApiError(400, "invalid_field",
+                       f"字段 {field} 编号长度需 1..{MAX_ID_LEN} 且不含 '/' 或控制字符")
+    return vid
+
+
+def _first_present(body: dict, names) -> tuple:
+    for k in names:
+        if k in body and body[k] is not None:
+            return k, body[k]
+    return None, _MISSING
+
+
+def parse_study_range(body: dict) -> tuple:
+    """档案员本次研究的年份范围（全局闭区间，必填）。"""
+    _k, raw = _first_present(body, _YEAR_RANGE_FIELDS)
+    if raw is not _MISSING:
+        return _year_pair(raw, "study_year_range")
+    # 兼容顶层 study_year_min/study_year_max 之类的散列写法
+    lo_v = body.get("study_year_min", body.get("study_year_start", body.get("year_min")))
+    hi_v = body.get("study_year_max", body.get("study_year_end", body.get("year_max")))
+    if lo_v is not None and hi_v is not None:
+        return parse_year_int(lo_v, "study_year_min"), parse_year_int(hi_v, "study_year_max")
+    raise ApiError(400, "missing_study_year_range",
+                   "签发年代目录必须提供本次研究的年份范围 study_year_range: [起年, 止年]")
+
+
+def parse_receipt_limits(body: dict) -> dict:
+    """个别回执的更窄年份界限：{receipt_id: (lo,hi)}；缺省为空。"""
+    _k, raw = _first_present(body, _RECEIPT_LIMIT_FIELDS)
+    if raw is _MISSING:
+        return {}
+    limits = {}
+    if isinstance(raw, dict):
+        for rid, spec in raw.items():
+            rid = parse_id_field(rid, "receipt_limits 的键")
+            if isinstance(spec, dict) and ("year_range" in spec or "range" in spec):
+                spec = spec.get("year_range", spec.get("range"))
+            limits[rid] = _year_pair(spec, f"receipt_limits[{rid}]")
+    elif isinstance(raw, list):
+        for i, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ApiError(400, "invalid_receipt_limits",
+                               f"receipt_limits[{i}] 必须是 {{receipt_id, year_range}} 对象")
+            rid = parse_id_field(item.get("receipt_id"), f"receipt_limits[{i}].receipt_id")
+            spec = item.get("year_range", item.get("range"))
+            if spec is None:
+                spec = {k: item[k] for k in _YEAR_LO_KEYS + _YEAR_HI_KEYS if k in item}
+            limits[rid] = _year_pair(spec, f"receipt_limits[{i}]")
+    else:
+        raise ApiError(400, "invalid_receipt_limits",
+                       "receipt_limits 必须是数组（每项含 receipt_id 与年份区间）或 "
+                       "{receipt_id: [lo,hi]} 对象")
+    return limits
+
+
+def parse_ordering(body: dict) -> list:
+    """档案员登记的严格先后约束，返回 [(earlier_rid, later_rid), ...]（去重保序）。"""
+    _k, raw = _first_present(body, _ORDERING_FIELDS)
+    if raw is _MISSING:
+        return []
+    if not isinstance(raw, list):
+        raise ApiError(400, "invalid_ordering", "ordering 必须是约束数组，每项为 [早回执, 晚回执] 或对象")
+    pairs = []
+    seen = set()
+    for i, item in enumerate(raw):
+        if isinstance(item, (list, tuple)):
+            if len(item) != 2:
+                raise ApiError(400, "invalid_ordering",
+                               f"ordering[{i}] 必须是 [earlier_receipt_id, later_receipt_id]")
+            a, b = parse_id_field(item[0], f"ordering[{i}][0]"), parse_id_field(item[1], f"ordering[{i}][1]")
+        elif isinstance(item, dict):
+            a_v = next((item[k] for k in _EARLIER_KEYS if k in item), _MISSING)
+            b_v = next((item[k] for k in _LATER_KEYS if k in item), _MISSING)
+            if a_v is _MISSING or b_v is _MISSING:
+                raise ApiError(400, "invalid_ordering",
+                               f"ordering[{i}] 必须给出较早与较晚回执编号"
+                               f"（如 {{\"earlier_receipt_id\":...,\"later_receipt_id\":...}}）")
+            a = parse_id_field(a_v, f"ordering[{i}].earlier")
+            b = parse_id_field(b_v, f"ordering[{i}].later")
+        else:
+            raise ApiError(400, "invalid_ordering", f"ordering[{i}] 必须是数组或对象")
+        key = (a, b)
+        if key not in seen:
+            seen.add(key)
+            pairs.append(key)
+    return pairs
+
+
+def parse_date_result(body: dict, *, require_explicit: bool) -> tuple:
+    """解析取样的年代结果登记/更正。
+
+    返回 (date_status, intervals)；measured 时 intervals 为非空合并区间并，
+    none 时 intervals=[]。require_explicit=True 用于更正接口：必须明确给出
+    新区间或显式撤销为没有可用年代。
+    """
+    # 嵌套 date_result 对象（{"status":..., "intervals":[...]}）
+    nested = body.get("date_result")
+    nested_raw = _MISSING
+    nested_status = _MISSING
+    if isinstance(nested, dict):
+        nested_raw = nested.get("year_intervals", nested.get("intervals", _MISSING))
+        nested_status = nested.get("date_status", nested.get("status", _MISSING))
+
+    raw = body.get("year_intervals", body.get("intervals", _MISSING))
+    if raw is _MISSING and nested_raw is not _MISSING:
+        raw = nested_raw
+
+    if raw is not _MISSING:
+        if raw is None:
+            return DATE_SAMPLE_NONE, []
+        if isinstance(raw, list):
+            if len(raw) == 0:
+                return DATE_SAMPLE_NONE, []  # 空区间数组 = 撤销年代结果
+            return DATE_SAMPLE_MEASURED, parse_year_intervals(raw, "year_intervals")
+        raise ApiError(400, "invalid_year_intervals",
+                       "year_intervals 必须是区间数组（或 null/[] 表示没有可用年代）")
+
+    status_v = body.get("date_status", _MISSING)
+    if status_v is _MISSING and nested_status is not _MISSING:
+        status_v = nested_status
+    if status_v is not _MISSING:
+        if not isinstance(status_v, str):
+            raise ApiError(400, "invalid_date_status",
+                           "date_status 必须是 measured 或 none（也接受中文/别名）")
+        key = status_v.strip().lower()
+        mapped = _DATE_RESULT_STATUSES.get(key) or _DATE_RESULT_STATUSES.get(status_v.strip())
+        if mapped is DATE_SAMPLE_NONE:
+            return DATE_SAMPLE_NONE, []
+        if mapped is DATE_SAMPLE_MEASURED:
+            raise ApiError(400, "invalid_date_result",
+                           "date_status=measured 时必须同时提供非空 year_intervals 闭区间数组")
+        raise ApiError(400, "invalid_date_status",
+                       f"无法识别 date_status={status_v!r}；请使用 measured（附 year_intervals）或 none")
+
+    if require_explicit:
+        raise ApiError(400, "missing_date_result",
+                       "更正年代结果必须提供 year_intervals（新的若干闭区间）"
+                       "或 date_status=\"none\"（标为没有可用年代）")
+    return DATE_SAMPLE_NONE, []
+
+
+# ---------------------------------------------------------------------------
+# 材料侧：取样需求作为终端盒下界的逐回执整数流可行性（Dinic 成块增广）
+# ---------------------------------------------------------------------------
+
+class IntegerMaxFlow:
+    """稀疏图整数最大流（Dinic）；边容量为大整数，按瓶颈成块推送，不逐单位。"""
+
+    def __init__(self, n: int):
+        self.n = n
+        self.graph = [[] for _ in range(n)]
+
+    def add_edge(self, u: int, v: int, cap: int):
+        # 边表示为 [to, cap, rev_index]
+        self.graph[u].append([v, cap, len(self.graph[v])])
+        self.graph[v].append([u, 0, len(self.graph[u]) - 1])
+
+    def max_flow(self, s: int, t: int) -> int:
+        from collections import deque
+        flow = 0
+        INF = 10 ** 100
+        while True:
+            level = [-1] * self.n
+            level[s] = 0
+            queue = deque([s])
+            while queue:
+                u = queue.popleft()
+                for v, cap, _rev in self.graph[u]:
+                    if cap > 0 and level[v] < 0:
+                        level[v] = level[u] + 1
+                        queue.append(v)
+            if level[t] < 0:
+                return flow
+            it = [0] * self.n
+
+            def dfs(u: int, push: int) -> int:
+                if u == t:
+                    return push
+                while it[u] < len(self.graph[u]):
+                    e = self.graph[u][it[u]]
+                    v, cap, _rev = e
+                    if cap > 0 and level[v] == level[u] + 1:
+                        sent = dfs(v, min(push, cap))
+                        if sent:
+                            e[1] -= sent
+                            self.graph[v][e[2]][1] += sent
+                            return sent
+                    it[u] += 1
+                return 0
+
+            while True:
+                sent = dfs(s, INF)
+                if not sent:
+                    break
+                flow += sent
+
+
+def material_demands_verdict(intakes: list, box_weights: dict, operations: list,
+                             demands: dict) -> tuple:
+    """
+    对给定「取样→回执」绑定产生的需求 D={(box_id, receipt_id): 毫克数}，
+    逐回执判定带终端下界的整数来源流是否可行。
+
+    intakes: [{"receipt_id","intake_box_id","weight_mg"}]（每张已入库回执）
+    box_weights: {box_id: 盒净重 mg}
+    operations: [{"op_id","inputs":[box_id...(seq 序)],
+                  "outputs":[{"box_id","weight_mg"}]}]
+    返回 (ok, per_receipt_info)。
+    """
+    intake_rids = {it["receipt_id"] for it in intakes}
+    for (_bid, rid) in demands:
+        if rid not in intake_rids:
+            return False, []
+
+    box_ids = list(box_weights)
+    op_ids = [op["op_id"] for op in operations]
+    retired_by_box = {}
+    for op in operations:
+        for bid in op["inputs"]:
+            retired_by_box[bid] = op["op_id"]
+
+    info = []
+    for it in intakes:
+        rid = it["receipt_id"]
+        supply = int(it["weight_mg"])
+        box_node = {bid: 2 + i for i, bid in enumerate(box_ids)}
+        op_node = {oid: 2 + len(box_ids) + i for i, oid in enumerate(op_ids)}
+        ss = 2 + len(box_ids) + len(op_ids)
+        tt = ss + 1
+        n_nodes = tt + 1
+        din = IntegerMaxFlow(n_nodes)
+        s, t = 0, 1
+        balance = [0] * n_nodes
+
+        def add_lb_edge(u: int, v: int, cap: int, lower: int = 0):
+            if lower > cap:
+                raise ApiError(422, "date_catalog_infeasible",
+                               f"材料需求 {lower}mg 超过盒容量 {cap}mg")
+            din.add_edge(u, v, cap - lower)
+            balance[u] -= lower
+            balance[v] += lower
+
+        # 回执 R 的全部来源质量在其首盒为纯来源、总量 W_R。
+        add_lb_edge(s, box_node[it["intake_box_id"]], supply, 0)
+
+        for bid in box_ids:
+            w = int(box_weights[bid])
+            if bid in retired_by_box:
+                # 退役盒整盒投入操作 -> 流向操作转运节点（容量=盒重）。
+                add_lb_edge(box_node[bid], op_node[retired_by_box[bid]], w, 0)
+            else:
+                # 终端盒（active/locked/handed）-> 汇点；该回执在该盒的取样需求
+                # 是此边上的下界。
+                add_lb_edge(box_node[bid], t, w, demands.get((bid, rid), 0))
+
+        for op in operations:
+            for out in op["outputs"]:
+                add_lb_edge(op_node[op["op_id"]], box_node[out["box_id"]],
+                            int(out["weight_mg"]), 0)
+
+        # 要求该回执恰好运送 W_R：等价于加一条 t->s、下界=上界=W_R 的人工边，
+        # 只登记余额（残量容量为 0）。
+        balance[t] -= supply
+        balance[s] += supply
+
+        super_need = 0
+        for v in range(n_nodes):
+            if balance[v] > 0:
+                din.add_edge(ss, v, balance[v])
+                super_need += balance[v]
+            elif balance[v] < 0:
+                din.add_edge(v, tt, -balance[v])
+        got = din.max_flow(ss, tt)
+        ok = got == super_need
+        dem = [{"box_id": bid, "required_mg": d}
+               for (bid, rr), d in sorted(demands.items()) if rr == rid]
+        info.append({"receipt_id": rid, "supply_mg": supply,
+                     "demands": dem, "feasible": ok})
+        if not ok:
+            return False, info
+    return True, info
+
+
+# ---------------------------------------------------------------------------
+# 年份侧：区间并域 + 严格先后 DAG 的精确投影
+# ---------------------------------------------------------------------------
+
+def ordering_cycle(edges: list, n: int):
+    """返回有向环上的节点索引列表（含重复起点）；无环返回 None。"""
+    adj = [[] for _ in range(n)]
+    for u, v in edges:
+        adj[u].append(v)
+    color = [0] * n  # 0=未访问 1=在当前栈 2=完成
+    stack = []
+
+    def dfs(u):
+        color[u] = 1
+        stack.append(u)
+        for w in adj[u]:
+            if color[w] == 1:
+                return stack[stack.index(w):] + [w]
+            if color[w] == 0:
+                found = dfs(w)
+                if found:
+                    return found
+        stack.pop()
+        color[u] = 2
+        return None
+
+    for u in range(n):
+        if color[u] == 0:
+            found = dfs(u)
+            if found:
+                return found
+    return None
+
+
+def topological_order(edges: list, n: int):
+    adj = [[] for _ in range(n)]
+    indeg = [0] * n
+    for u, v in edges:
+        adj[u].append(v)
+        indeg[v] += 1
+    queue = [i for i in range(n) if indeg[i] == 0]
+    order = []
+    while queue:
+        u = queue.pop()
+        order.append(u)
+        for w in adj[u]:
+            indeg[w] -= 1
+            if indeg[w] == 0:
+                queue.append(w)
+    return order if len(order) == n else None
+
+
+def year_projection(domains: list, edges: list) -> tuple:
+    """
+    对固定的回执年份域 domains[i]（合并闭区间并）与严格约束 edges=[(u,v)]
+    （y_u < y_v），计算每个变量在全部可行年份赋值中的精确可能年份区间并，
+    并返回一份具体可行年份赋值（分量组合中前向最小解）作为见证。
+
+    方法：枚举每个变量选择的一个区间分量；单区间 + 纯先后约束下，两趟
+    差分边界 DP 给出该分量组合的精确投影 [L_v,U_v]；所有分量组合取并。
+    不逐年枚举。
+    """
+    n = len(domains)
+    if any(len(d) == 0 for d in domains):
+        return [[] for _ in range(n)], None
+    order = topological_order(edges, n)
+    if order is None:
+        return [[] for _ in range(n)], None
+    succ = [[] for _ in range(n)]
+    pred = [[] for _ in range(n)]
+    for u, v in edges:
+        succ[u].append(v)
+        pred[v].append(u)
+
+    result = [[] for _ in range(n)]
+    witness = None
+    choice = [0] * n
+
+    def evaluate_choice():
+        nonlocal witness
+        low = [domains[v][choice[v]][0] for v in range(n)]
+        high = [domains[v][choice[v]][1] for v in range(n)]
+        forward = low[:]
+        for v in order:
+            bound = domains[v][choice[v]][0]
+            for u in pred[v]:
+                bound = max(bound, forward[u] + 1)  # 严格早于 => 至少 +1 年
+            forward[v] = bound
+        backward = high[:]
+        for v in reversed(order):
+            bound = domains[v][choice[v]][1]
+            for w in succ[v]:
+                bound = min(bound, backward[w] - 1)
+            backward[v] = bound
+        for v in range(n):
+            if forward[v] > backward[v]:
+                return  # 该分量组合整体不可行
+        for v in range(n):
+            result[v].append((forward[v], backward[v]))
+        if witness is None:
+            witness = dict(enumerate(forward))
+
+    def enumerate_components(v: int):
+        if v == n:
+            evaluate_choice()
+            return
+        for c in range(len(domains[v])):
+            choice[v] = c
+            enumerate_components(v + 1)
+
+    enumerate_components(0)
+    return [merge_year_intervals(r) for r in result], witness
+
+
+def solve_date_catalog(*, receipt_ids: list, intakes: list, box_weights: dict,
+                       operations: list, samplings: list, study_range: tuple,
+                       receipt_limits: dict, ordering: list) -> dict:
+    """
+    求解一份年代目录的全部可能年份。纯数据入口（HTTP 动作与单元测试共用）。
+
+    samplings: [{"sample_id","box_id","used_mg","intervals": [[lo,hi],...] 或 None}]
+    返回 {"ok": True, "possible": {rid: 区间并}, "witness": {...}, ...}
+    或 {"ok": False, "reason": "ordering_cycle|material_infeasible|year_infeasible", ...}。
+    """
+    n = len(receipt_ids)
+    index = {rid: i for i, rid in enumerate(receipt_ids)}
+    edges = [(index[a], index[b]) for a, b in ordering]
+
+    cycle = ordering_cycle(edges, n)
+    if cycle is not None:
+        cyc_ids = [receipt_ids[i] for i in cycle[:-1] if 0 <= i < n]
+        return {"ok": False, "reason": "ordering_cycle", "cycle": cyc_ids}
+
+    intake_rids = [it["receipt_id"] for it in intakes]
+
+    # 材料判定缓存：键为排序后的需求项；年份投影缓存：键为规范化域签名。
+    material_cache = {}
+
+    def material_ok(demands: dict) -> bool:
+        key = tuple(sorted(demands.items()))
+        if key not in material_cache:
+            material_cache[key] = material_demands_verdict(
+                intakes, box_weights, operations, demands)[0]
+        return material_cache[key]
+
+    # 每个取样可绑定的回执：先做单取样需求流筛选（MRV 排序也用它）。
+    candidates = {}
+    for s in samplings:
+        cand = [rid for rid in intake_rids
+                if material_ok({(s["box_id"], rid): int(s["used_mg"])})]
+        candidates[s["sample_id"]] = cand
+
+    ordered_sids = sorted(
+        [s["sample_id"] for s in samplings],
+        key=lambda sid: (len(candidates[sid]), sid),
+    )
+    sample_by_id = {s["sample_id"]: s for s in samplings}
+
+    study_union = [tuple(study_range)]
+    limits = receipt_limits or {}
+
+    def initial_domains() -> list:
+        domains = []
+        for rid in receipt_ids:
+            d = list(study_union)
+            if rid in limits:
+                d = intersect_year_unions(d, [tuple(limits[rid])])
+            domains.append(d)
+        return domains
+
+    projection_cache = {}
+
+    def projection_for(domains: list):
+        key = tuple(tuple(d) for d in domains)
+        if key not in projection_cache:
+            projection_cache[key] = year_projection(domains, edges)
+        return projection_cache[key]
+
+    empty_proj = [[] for _ in range(n)]
+    memo = {}
+    nodes = 0
+
+    def dfs_union(k: int, demands: dict, domains: list):
+        nonlocal nodes
+        nodes += 1
+        demand_sig = tuple(sorted(demands.items()))
+        domain_sig = tuple(tuple(d) for d in domains)
+        mkey = (k, demand_sig, domain_sig)
+        if mkey in memo:
+            return memo[mkey]
+
+        proj, _w = projection_for(domains)
+        if any(len(p) == 0 for p in proj):
+            memo[mkey] = empty_proj
+            return empty_proj
+
+        if k == len(ordered_sids):
+            memo[mkey] = proj
+            return proj
+
+        sid = ordered_sids[k]
+        s = sample_by_id[sid]
+        accumulated = [[] for _ in range(n)]
+        for rid in candidates[sid]:
+            new_demands = dict(demands)
+            dkey = (s["box_id"], rid)
+            new_demands[dkey] = new_demands.get(dkey, 0) + int(s["used_mg"])
+            if not material_ok(new_demands):
+                continue
+            ri = index[rid]
+            new_domains = [list(d) for d in domains]
+            if s.get("intervals"):
+                new_domains[ri] = intersect_year_unions(
+                    new_domains[ri], s["intervals"])
+            sub = dfs_union(k + 1, new_demands, new_domains)
+            for i in range(n):
+                accumulated[i] = union_year_unions([accumulated[i], sub[i]])
+        result = [merge_year_intervals(a) for a in accumulated]
+        memo[mkey] = result
+        return result
+
+    init_domains = initial_domains()
+    possible = dfs_union(0, {}, init_domains)
+
+    if n > 0 and not any(possible):
+        any_material = _any_material_binding(
+            intakes, box_weights, operations, samplings, candidates,
+            ordered_sids, sample_by_id, material_ok)
+        return {"ok": False,
+                "reason": "year_infeasible" if any_material else "material_infeasible",
+                "search_nodes": nodes, "memo_states": len(memo)}
+
+    witness = _find_witness(
+        receipt_ids, index, edges, intakes, box_weights, operations,
+        samplings, ordered_sids, sample_by_id, candidates, init_domains,
+        projection_for, material_ok)
+
+    return {"ok": True,
+            "possible": {rid: possible[i] for i, rid in enumerate(receipt_ids)},
+            "witness": witness,
+            "search_nodes": nodes,
+            "memo_states": len(memo),
+            "projection_cache_size": len(projection_cache),
+            "material_cache_size": len(material_cache)}
+
+
+def _any_material_binding(intakes, box_weights, operations, samplings, candidates,
+                          ordered_sids, sample_by_id, material_ok) -> bool:
+    """是否存在至少一个完整绑定满足材料流（用于区分拒绝原因）。"""
+    def rec(k: int, demands: dict) -> bool:
+        if k == len(ordered_sids):
+            return material_ok(demands)
+        sid = ordered_sids[k]
+        s = sample_by_id[sid]
+        for rid in candidates[sid]:
+            new_demands = dict(demands)
+            key = (s["box_id"], rid)
+            new_demands[key] = new_demands.get(key, 0) + int(s["used_mg"])
+            if material_ok(new_demands) and rec(k + 1, new_demands):
+                return True
+        return False
+    return rec(0, {})
+
+
+def _find_witness(receipt_ids, index, edges, intakes, box_weights, operations,
+                  samplings, ordered_sids, sample_by_id, candidates,
+                  init_domains, projection_for, material_ok):
+    """首解 DFS：找一份具体完整解释（绑定 + 年份 + 材料流凭证）。"""
+    n = len(receipt_ids)
+
+    def rec(k: int, demands: dict, domains: list, attach: dict):
+        if k == len(ordered_sids):
+            proj, years = projection_for(domains)
+            if years is not None and all(proj[i] for i in range(n)):
+                ok, info = material_demands_verdict(
+                    intakes, box_weights, operations, demands)
+                if ok:
+                    return {
+                        "binding": dict(attach),
+                        "years": {receipt_ids[i]: years[i] for i in range(n)},
+                        "material_checks": info,
+                    }
+            return None
+        sid = ordered_sids[k]
+        s = sample_by_id[sid]
+        for rid in candidates[sid]:
+            new_demands = dict(demands)
+            key = (s["box_id"], rid)
+            new_demands[key] = new_demands.get(key, 0) + int(s["used_mg"])
+            if not material_ok(new_demands):
+                continue
+            ri = index[rid]
+            new_domains = [list(d) for d in domains]
+            if s.get("intervals"):
+                new_domains[ri] = intersect_year_unions(
+                    new_domains[ri], s["intervals"])
+            attach[sid] = rid
+            found = rec(k + 1, new_demands, new_domains, attach)
+            if found is not None:
+                return found
+            del attach[sid]
+        return None
+
+    return rec(0, {}, init_domains, {})
+
+
+# ---------------------------------------------------------------------------
+# 年代取样 / 年代目录：行 -> 字典 与领域动作（均在 BEGIN IMMEDIATE 事务内）
+# ---------------------------------------------------------------------------
+
+def current_intervals_for_version(conn, sample_id: str, version: int) -> list:
+    rows = conn.execute(
+        "SELECT year_lo, year_hi FROM date_sample_intervals "
+        "WHERE sample_id=? AND version=? ORDER BY seq",
+        (sample_id, version)).fetchall()
+    return merge_year_intervals([(r["year_lo"], r["year_hi"]) for r in rows])
+
+
+def date_sample_dict(conn, row: sqlite3.Row) -> dict:
+    intervals = current_intervals_for_version(
+        conn, row["sample_id"], row["current_version"])
+    return {
+        "sample_id": row["sample_id"],
+        "profile_id": row["profile_id"],
+        "box_id": row["box_id"],
+        "used_mg": int(row["used_mg"]),
+        "date_status": row["date_status"],
+        "version": int(row["current_version"]),
+        "year_intervals": intervals if row["date_status"] == DATE_SAMPLE_MEASURED else [],
+        "note": row["note"],
+        "req_id": row["req_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def load_date_samples(conn: sqlite3.Connection, profile_id: str = None) -> list:
+    if profile_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM date_samples WHERE profile_id=? "
+            "ORDER BY created_at, sample_id", (profile_id,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM date_samples ORDER BY created_at, sample_id").fetchall()
+    return [date_sample_dict(conn, r) for r in rows]
+
+
+def get_date_sample_detail(conn: sqlite3.Connection, sample_id: str) -> dict:
+    row = conn.execute("SELECT * FROM date_samples WHERE sample_id=?",
+                       (sample_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "date_sample_not_found",
+                       f"年代取样 {sample_id} 不存在")
+    versions = []
+    for vr in conn.execute(
+            "SELECT version,date_status,note,req_id,created_at "
+            "FROM date_sample_versions WHERE sample_id=? ORDER BY version",
+            (sample_id,)).fetchall():
+        ivs = current_intervals_for_version(conn, sample_id, vr["version"])
+        versions.append({
+            "version": int(vr["version"]),
+            "date_status": vr["date_status"],
+            "year_intervals": ivs if vr["date_status"] == DATE_SAMPLE_MEASURED else [],
+            "note": vr["note"],
+            "req_id": vr["req_id"],
+            "created_at": vr["created_at"],
+        })
+    return {"sample": date_sample_dict(conn, row), "versions": versions}
+
+
+def action_register_date_sample(conn: sqlite3.Connection, body: dict):
+    """实验室对已交接盒登记一次取样（编号 + 正整数毫克 + 可选初始年代结果）。"""
+    sample_id = parse_id_field(body.get("sample_id"), "sample_id")
+    box_id = parse_box_id(body.get("box_id"), "box_id")
+    used_mg = parse_mg(body.get("used_mg"), "used_mg")
+    profile_id = body.get("profile_id")
+    if profile_id is not None:
+        profile_id = require_text(body, "profile_id", 64)
+    date_status, intervals = parse_date_result(body, require_explicit=False)
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        raise ApiError(400, "invalid_field", "note 必须是字符串")
+    note = note.strip() if isinstance(note, str) and note.strip() else None
+    if note and len(note) > 500:
+        raise ApiError(400, "invalid_field", "note 最长 500 字")
+
+    box = get_box_row(conn, box_id)
+    if box is None:
+        raise ApiError(404, "box_not_found", f"取样对应盒 {box_id} 不存在")
+    if profile_id is not None and profile_id != box["profile_id"]:
+        raise ApiError(400, "box_profile_mismatch",
+                       f"请求 profile_id={profile_id} 与盒所属剖面 {box['profile_id']} 不一致",
+                       details={"requested_profile_id": profile_id,
+                                "box_profile_id": box["profile_id"]})
+    profile_id = box["profile_id"]
+    if get_profile_row(conn, profile_id) is None:
+        raise ApiError(404, "profile_not_found", f"剖面 {profile_id} 不存在")
+
+    if box["status"] != BOX_HANDED:
+        raise ApiError(
+            409, "date_sample_box_not_handed",
+            "只有已经确认交接（status=handed）的盒才能登记实验室年代取样；"
+            "在库/锁定/退役盒的材料尚未经交接进入实验室",
+            details={"box_id": box_id, "status": box["status"],
+                     "locked_by_order_id": box["locked_by_order_id"],
+                     "handed_by_order_id": box["handed_by_order_id"]})
+
+    if conn.execute("SELECT 1 FROM date_samples WHERE sample_id=?",
+                    (sample_id,)).fetchone():
+        raise ApiError(409, "date_sample_exists",
+                       f"取样编号 {sample_id} 已登记；取样编号全局唯一、不可复用")
+
+    # 同盒各次取样互不重叠、累计正整数毫克不得超出盒重（登记时强校验）。
+    used_total = int(conn.execute(
+        "SELECT COALESCE(SUM(used_mg),0) FROM date_samples WHERE box_id=?",
+        (box_id,)).fetchone()[0])
+    box_weight = int(box["weight_mg"])
+    if used_total + used_mg > box_weight:
+        raise ApiError(
+            409, "date_sample_mass_exceeds_box",
+            "同一盒的各次取样质量之和不得超过盒净重（各次取样互不重叠）",
+            details={"box_id": box_id, "box_weight_mg": box_weight,
+                     "already_sampled_mg": used_total,
+                     "requested_used_mg": used_mg,
+                     "total_after_mg": used_total + used_mg})
+
+    now = now_iso()
+    req_id = body.get("req_id") or ""
+    conn.execute(
+        """INSERT INTO date_samples(sample_id,profile_id,box_id,used_mg,date_status,
+                                     current_version,note,req_id,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (sample_id, profile_id, box_id, used_mg, date_status, 1, note,
+         req_id, now, now))
+    conn.execute(
+        """INSERT INTO date_sample_versions(sample_id,version,date_status,note,req_id,created_at)
+           VALUES(?,1,?,?,?,?)""",
+        (sample_id, date_status, note, req_id, now))
+    for seq, (lo, hi) in enumerate(intervals, start=1):
+        conn.execute(
+            """INSERT INTO date_sample_intervals(sample_id,version,seq,year_lo,year_hi)
+               VALUES(?,1,?,?,?)""",
+            (sample_id, seq, lo, hi))
+
+    row = conn.execute("SELECT * FROM date_samples WHERE sample_id=?",
+                       (sample_id,)).fetchone()
+    return 201, {"sample": date_sample_dict(conn, row)}
+
+
+def action_correct_date_result(conn: sqlite3.Connection, sample_id: str, body: dict):
+    """为已有取样登记/更正年代结果：追加新版本（区间或撤销为 none）。
+
+    更正/撤销不释放已使用材料，也不改变取样必须同源的事实；旧版本与已签发
+    目录的快照均不受影响。
+    """
+    row = conn.execute("SELECT * FROM date_samples WHERE sample_id=?",
+                       (sample_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "date_sample_not_found",
+                       f"年代取样 {sample_id} 不存在")
+    date_status, intervals = parse_date_result(body, require_explicit=True)
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        raise ApiError(400, "invalid_field", "note 必须是字符串")
+    note = note.strip() if isinstance(note, str) and note.strip() else None
+    if note and len(note) > 500:
+        raise ApiError(400, "invalid_field", "note 最长 500 字")
+
+    new_version = int(row["current_version"]) + 1
+    now = now_iso()
+    req_id = body.get("req_id") or ""
+    conn.execute(
+        """INSERT INTO date_sample_versions(sample_id,version,date_status,note,req_id,created_at)
+           VALUES(?,?,?,?,?,?)""",
+        (sample_id, new_version, date_status, note, req_id, now))
+    for seq, (lo, hi) in enumerate(intervals, start=1):
+        conn.execute(
+            """INSERT INTO date_sample_intervals(sample_id,version,seq,year_lo,year_hi)
+               VALUES(?,?,?,?,?)""",
+            (sample_id, new_version, seq, lo, hi))
+    conn.execute(
+        "UPDATE date_samples SET date_status=?, current_version=?, updated_at=? "
+        "WHERE sample_id=?",
+        (date_status, new_version, now, sample_id))
+
+    updated = conn.execute("SELECT * FROM date_samples WHERE sample_id=?",
+                           (sample_id,)).fetchone()
+    return 200, {"sample": date_sample_dict(conn, updated),
+                  "changed": True, "version": new_version}
+
+
+def _build_catalog_document(conn: sqlite3.Connection, body: dict, catalog_id: str,
+                            profile_row: sqlite3.Row, study: tuple, limits: dict,
+                            ordering: list) -> dict:
+    profile_id = profile_row["profile_id"]
+    rec_rows = conn.execute(
+        "SELECT receipt_id,created_at,note,x0,y0,x1,y1 FROM extractions "
+        "WHERE profile_id=? ORDER BY created_at, receipt_id",
+        (profile_id,)).fetchall()
+    receipt_ids = [r["receipt_id"] for r in rec_rows]
+
+    samples = load_date_samples(conn, profile_id)
+    graph = load_profile_sample_graph(conn, profile_id)
+    intakes_eng = [{
+        "receipt_id": i["receipt_id"],
+        "intake_box_id": i["intake_box_id"],
+        "weight_mg": int(i["weight_mg"]),
+    } for i in graph["intakes"]]
+    box_weights = {b["box_id"]: int(b["weight_mg"]) for b in graph["box_list"]}
+    operations_eng = []
+    for op in graph["ops"]:
+        operations_eng.append({
+            "op_id": op["op_id"],
+            "inputs": [x["box_id"] for x in graph["inputs_by_op"].get(op["op_id"], [])],
+            "outputs": [{"box_id": x["box_id"], "weight_mg": int(x["weight_mg"])}
+                        for x in graph["outputs_by_op"].get(op["op_id"], [])],
+        })
+    samplings_eng = [{
+        "sample_id": s["sample_id"],
+        "box_id": s["box_id"],
+        "used_mg": int(s["used_mg"]),
+        "intervals": s["year_intervals"]
+        if s["date_status"] == DATE_SAMPLE_MEASURED else None,
+    } for s in samples]
+
+    result = solve_date_catalog(
+        receipt_ids=receipt_ids, intakes=intakes_eng, box_weights=box_weights,
+        operations=operations_eng, samplings=samplings_eng,
+        study_range=study, receipt_limits=limits, ordering=ordering)
+
+    if not result["ok"]:
+        details = {
+            "profile_id": profile_id,
+            "reason": result["reason"],
+            "study_year_range": [study[0], study[1]],
+            "receipt_count": len(receipt_ids),
+            "sampling_count": len(samples),
+            "measured_sampling_count": sum(
+                1 for s in samples if s["date_status"] == DATE_SAMPLE_MEASURED),
+            "rule": "目录仅在存在一份完整解释时签发：每张回执有年份；全部取样"
+                    "在守恒来源历史下取得足量、互不重叠的同源材料；现行测量与"
+                    "档案员限制同时满足。",
+        }
+        if result.get("cycle"):
+            details["ordering_cycle"] = result["cycle"]
+        if result["reason"] == "year_infeasible":
+            details["hint"] = "材料来源可行，但现行年代测量、个别界限与严格先后" \
+                              "约束不存在同时满足的年份赋值；可更正测量/放宽限制后重试。"
+        if result["reason"] == "material_infeasible":
+            details["hint"] = "不存在满足全部取样同源足量、互不重叠与来源守恒的" \
+                              "材料解释；请核对交接/混合分装记录与取样质量。"
+        raise ApiError(422, "date_catalog_infeasible",
+                       "不存在完整解释，年代目录拒绝签发（未保存任何目录）",
+                       details=details)
+
+    now = now_iso()
+    possible = result["possible"]
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        raise ApiError(400, "invalid_field", "note 必须是字符串")
+    note = note.strip() if isinstance(note, str) and note.strip() else None
+    if note and len(note) > 500:
+        raise ApiError(400, "invalid_field", "note 最长 500 字")
+
+    conditions = {
+        "study_year_range": [study[0], study[1]],
+        "receipt_year_limits": [
+            {"receipt_id": rid, "year_range": [limits[rid][0], limits[rid][1]]}
+            for rid in receipt_ids if rid in limits
+        ],
+        "ordering": [
+            {"earlier_receipt_id": a, "later_receipt_id": b} for a, b in ordering
+        ],
+        "ordering_acyclic": True,
+    }
+    document = {
+        "catalog_id": catalog_id,
+        "catalog_kind": "profile_year_catalog",
+        "service": SERVICE_NAME,
+        "service_version": SERVICE_VERSION,
+        "profile_id": profile_id,
+        "status": CATALOG_ISSUED,
+        "issued_at": now,
+        "note": note,
+        "study_conditions": conditions,
+        "possible_years": [
+            {
+                "receipt_id": rid,
+                "year_intervals": possible.get(rid, []),
+                "possible": bool(possible.get(rid)),
+            }
+            for rid in receipt_ids
+        ],
+        "receipts": [
+            {
+                "receipt_id": r["receipt_id"],
+                "created_at": r["created_at"],
+                "note": r["note"],
+                "rect": {"x0": r["x0"], "y0": r["y0"], "x1": r["x1"], "y1": r["y1"]},
+            }
+            for r in rec_rows
+        ],
+        "adopted_samplings": samples,
+        "complete_interpretation_witness": result.get("witness"),
+        "method": {
+            "year_representation": "整数日历年闭区间之并；连续年份合并、空档保留；"
+                                  "区间代数与两趟差分边界 DP，不逐年枚举",
+            "material_representation": "取样需求作为终端盒来源下界的逐回执整数流；"
+                                       "Dinic 成块增广，不逐毫克展开；联合分配由"
+                                       "整数运输补全定理保证",
+            "binding_search": "取样→未知来源回执的记忆化 DFS（MRV + 需求/域签名缓存）",
+        },
+        "summary": {
+            "receipt_count": len(receipt_ids),
+            "sampling_count": len(samples),
+            "measured_sampling_count": sum(
+                1 for s in samples if s["date_status"] == DATE_SAMPLE_MEASURED),
+            "possible_receipt_count": sum(1 for rid in receipt_ids if possible.get(rid)),
+            "search_nodes": result.get("search_nodes"),
+            "memo_states": result.get("memo_states"),
+        },
+    }
+    return document
+
+
+def action_issue_date_catalog(conn: sqlite3.Connection, body: dict):
+    """档案员签发剖面年代目录：单次事务内读取完整实验室状态、求解并保存不可变快照。"""
+    profile_id = require_text(body, "profile_id", 64)
+    prof = get_profile_row(conn, profile_id)
+    if prof is None:
+        raise ApiError(404, "profile_not_found", f"剖面 {profile_id} 不存在")
+
+    catalog_id = body.get("catalog_id")
+    if catalog_id is not None:
+        catalog_id = parse_id_field(catalog_id, "catalog_id")
+        if conn.execute("SELECT 1 FROM date_catalogs WHERE catalog_id=?",
+                        (catalog_id,)).fetchone():
+            raise ApiError(409, "catalog_id_exists",
+                          f"目录编号 {catalog_id} 已签发；目录编号不可复用")
+    else:
+        catalog_id = "CAT-" + uuid.uuid4().hex
+
+    study = parse_study_range(body)
+    limits = parse_receipt_limits(body)
+    ordering = parse_ordering(body)
+
+    receipt_rows = conn.execute(
+        "SELECT receipt_id FROM extractions WHERE profile_id=?",
+        (profile_id,)).fetchall()
+    receipt_set = {r["receipt_id"] for r in receipt_rows}
+    for rid in limits:
+        if rid not in receipt_set:
+            raise ApiError(404, "receipt_not_found",
+                           f"个别年份界限引用的回执 {rid} 不属于剖面 {profile_id}")
+    for a, b in ordering:
+        for rid in (a, b):
+            if rid not in receipt_set:
+                raise ApiError(404, "receipt_not_found",
+                               f"先后约束引用的回执 {rid} 不属于剖面 {profile_id}")
+
+    document = _build_catalog_document(
+        conn, body, catalog_id, prof, study, limits, ordering)
+
+    now = document["issued_at"]
+    conditions_json = json.dumps(document["study_conditions"], ensure_ascii=False,
+                                 separators=(",", ":"))
+    document_json = json.dumps(document, ensure_ascii=False, separators=(",", ":"))
+    req_id = body.get("req_id") or ""
+    conn.execute(
+        """INSERT INTO date_catalogs(catalog_id,profile_id,req_id,study_lo,study_hi,
+                                     conditions_json,document_json,created_at)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        (catalog_id, profile_id, req_id, study[0], study[1],
+         conditions_json, document_json, now))
+    return 201, {"catalog": document}
+
+
+def list_date_catalogs(conn: sqlite3.Connection, profile_id: str = None) -> list:
+    if profile_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM date_catalogs WHERE profile_id=? "
+            "ORDER BY created_at DESC, catalog_id", (profile_id,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM date_catalogs ORDER BY created_at DESC, catalog_id").fetchall()
+    out = []
+    for r in rows:
+        doc = json.loads(r["document_json"])
+        out.append({
+            "catalog_id": r["catalog_id"],
+            "profile_id": r["profile_id"],
+            "status": CATALOG_ISSUED,
+            "issued_at": r["created_at"],
+            "study_year_range": [r["study_lo"], r["study_hi"]],
+            "note": doc.get("note"),
+            "summary": doc.get("summary", {}),
+            "possible_years": doc.get("possible_years", []),
+        })
+    return out
+
+
+def get_date_catalog_document(conn: sqlite3.Connection, catalog_id: str) -> dict:
+    row = conn.execute("SELECT document_json FROM date_catalogs WHERE catalog_id=?",
+                       (catalog_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "date_catalog_not_found",
+                       f"年代目录 {catalog_id} 不存在")
+    return json.loads(row["document_json"])
+
+
+# ---------------------------------------------------------------------------
 # HTTP 处理
 # ---------------------------------------------------------------------------
 
@@ -1950,6 +3177,15 @@ class ArchaeoHandler(BaseHTTPRequestHandler):
                             "GET  /api/test-orders/<order_id>",
                             "POST /api/test-orders/<order_id>/withdraw",
                             "POST /api/test-orders/<order_id>/handover",
+                            "POST /api/date-samples",
+                            "GET  /api/date-samples?profile_id=<id>",
+                            "GET  /api/date-samples/<sample_id>",
+                            "POST /api/date-samples/<sample_id>/date-result",
+                            "POST /api/date-catalogs",
+                            "GET  /api/date-catalogs?profile_id=<id>",
+                            "GET  /api/date-catalogs/<catalog_id>",
+                            "GET  /api/profiles/<profile_id>/date-samples",
+                            "GET  /api/profiles/<profile_id>/date-catalogs",
                         ],
                     })
                     return
@@ -2099,6 +3335,32 @@ class ArchaeoHandler(BaseHTTPRequestHandler):
                         return
                     raise ApiError(404, "not_found", f"路径 {path} 不存在")
 
+                # ---- 剖面年代编目查询 ----
+                if path == "/api/date-samples":
+                    pid = qs.get("profile_id", [None])[0]
+                    self.send_json(200, {"samples": load_date_samples(conn, pid)})
+                    return
+
+                if path.startswith("/api/date-samples/"):
+                    sid = path[len("/api/date-samples/"):].strip("/")
+                    if not sid or "/" in sid:
+                        raise ApiError(404, "not_found", f"路径 {path} 不存在")
+                    self.send_json(200, get_date_sample_detail(conn, sid))
+                    return
+
+                if path == "/api/date-catalogs":
+                    pid = qs.get("profile_id", [None])[0]
+                    self.send_json(200, {"catalogs": list_date_catalogs(conn, pid)})
+                    return
+
+                if path.startswith("/api/date-catalogs/"):
+                    cid = path[len("/api/date-catalogs/"):].strip("/")
+                    if not cid or "/" in cid:
+                        raise ApiError(404, "not_found", f"路径 {path} 不存在")
+                    doc = get_date_catalog_document(conn, cid)
+                    self.send_json(200, {"catalog": doc})
+                    return
+
                 if path.startswith("/api/images/") and path.endswith("/verify") is False \
                         and path.endswith("/condemn") is False:
                     rest = path[len("/api/images/"):].strip("/")
@@ -2142,6 +3404,12 @@ class ArchaeoHandler(BaseHTTPRequestHandler):
                                 "SELECT * FROM images WHERE profile_id=? "
                                 "ORDER BY created_at, image_id", (parts[0],)).fetchall()
                         self.send_json(200, {"images": [image_to_dict(r) for r in rows]})
+                        return
+                    if len(parts) == 2 and parts[1] == "date-samples":
+                        self.send_json(200, {"samples": load_date_samples(conn, parts[0])})
+                        return
+                    if len(parts) == 2 and parts[1] == "date-catalogs":
+                        self.send_json(200, {"catalogs": list_date_catalogs(conn, parts[0])})
                         return
 
                 raise ApiError(404, "not_found", f"路径 {path} 不存在")
@@ -2195,6 +3463,25 @@ class ArchaeoHandler(BaseHTTPRequestHandler):
                     else:
                         self.dispatch_write(
                             lambda c, b: action_handover_order(c, order_id, b), body)
+                    return
+
+            # ---- 剖面年代编目写接口 ----
+            if path == "/api/date-samples":
+                self.dispatch_write(action_register_date_sample, body)
+                return
+            if path == "/api/date-catalogs":
+                self.dispatch_write(action_issue_date_catalog, body)
+                return
+
+            date_sample_prefix = "/api/date-samples/"
+            if path.startswith(date_sample_prefix):
+                rest = path[len(date_sample_prefix):].strip("/")
+                segs = rest.split("/")
+                if len(segs) == 2 and segs[1] in (
+                        "date-result", "measurement", "dating", "intervals"):
+                    sample_id = segs[0]
+                    self.dispatch_write(
+                        lambda c, b: action_correct_date_result(c, sample_id, b), body)
                     return
 
             # /api/images/<id>/verify | /condemn
